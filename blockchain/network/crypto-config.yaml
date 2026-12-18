@@ -1,0 +1,47 @@
+OrdererOrgs:
+  - Name: Orderer
+    Domain: suraksh.local
+    EnableNodeOUs: true
+    Specs:
+      - Hostname: orderer
+        SANS:
+          - localhost
+          - 127.0.0.1
+          - orderer.suraksh.local
+
+PeerOrgs:
+  - Name: ExamAuthority
+    Domain: examauthority.suraksh.local
+    EnableNodeOUs: true
+    Template:
+      Count: 1
+      SANS:
+        - localhost
+        - 127.0.0.1
+        - peer0.examauthority.suraksh.local
+    Users:
+      Count: 1
+
+  - Name: ExamCenter
+    Domain: examcenter.suraksh.local
+    EnableNodeOUs: true
+    Template:
+      Count: 1
+      SANS:
+        - localhost
+        - 127.0.0.1
+        - peer0.examcenter.suraksh.local
+    Users:
+      Count: 1
+
+  - Name: Auditor
+    Domain: auditor.suraksh.local
+    EnableNodeOUs: true
+    Template:
+      Count: 1
+      SANS:
+        - localhost
+        - 127.0.0.1
+        - peer0.auditor.suraksh.local
+    Users:
+      Count: 1

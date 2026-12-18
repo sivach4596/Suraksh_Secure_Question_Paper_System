@@ -1,0 +1,169 @@
+Organizations:
+  - &OrdererOrg
+    Name: OrdererOrg
+    ID: OrdererMSP
+    MSPDir: organizations/ordererOrganizations/suraksh.local/msp
+    Policies:
+      Readers:
+        Type: Signature
+        Rule: "OR('OrdererMSP.member')"
+      Writers:
+        Type: Signature
+        Rule: "OR('OrdererMSP.member')"
+      Admins:
+        Type: Signature
+        Rule: "OR('OrdererMSP.admin')"
+    OrdererEndpoints:
+      - orderer.suraksh.local:7050
+
+  - &ExamAuthority
+    Name: ExamAuthorityMSP
+    ID: ExamAuthorityMSP
+    MSPDir: organizations/peerOrganizations/examauthority.suraksh.local/msp
+    Policies:
+      Readers:
+        Type: Signature
+        Rule: "OR('ExamAuthorityMSP.admin', 'ExamAuthorityMSP.peer', 'ExamAuthorityMSP.client')"
+      Writers:
+        Type: Signature
+        Rule: "OR('ExamAuthorityMSP.admin', 'ExamAuthorityMSP.client')"
+      Admins:
+        Type: Signature
+        Rule: "OR('ExamAuthorityMSP.admin')"
+      Endorsement:
+        Type: Signature
+        Rule: "OR('ExamAuthorityMSP.peer')"
+    AnchorPeers:
+      - Host: peer0.examauthority.suraksh.local
+        Port: 7051
+
+  - &ExamCenter
+    Name: ExamCenterMSP
+    ID: ExamCenterMSP
+    MSPDir: organizations/peerOrganizations/examcenter.suraksh.local/msp
+    Policies:
+      Readers:
+        Type: Signature
+        Rule: "OR('ExamCenterMSP.admin', 'ExamCenterMSP.peer', 'ExamCenterMSP.client')"
+      Writers:
+        Type: Signature
+        Rule: "OR('ExamCenterMSP.admin', 'ExamCenterMSP.client')"
+      Admins:
+        Type: Signature
+        Rule: "OR('ExamCenterMSP.admin')"
+      Endorsement:
+        Type: Signature
+        Rule: "OR('ExamCenterMSP.peer')"
+    AnchorPeers:
+      - Host: peer0.examcenter.suraksh.local
+        Port: 8051
+
+  - &Auditor
+    Name: AuditorMSP
+    ID: AuditorMSP
+    MSPDir: organizations/peerOrganizations/auditor.suraksh.local/msp
+    Policies:
+      Readers:
+        Type: Signature
+        Rule: "OR('AuditorMSP.admin', 'AuditorMSP.peer', 'AuditorMSP.client')"
+      Writers:
+        Type: Signature
+        Rule: "OR('AuditorMSP.admin', 'AuditorMSP.client')"
+      Admins:
+        Type: Signature
+        Rule: "OR('AuditorMSP.admin')"
+      Endorsement:
+        Type: Signature
+        Rule: "OR('AuditorMSP.peer')"
+    AnchorPeers:
+      - Host: peer0.auditor.suraksh.local
+        Port: 9051
+
+Capabilities:
+  Channel: &ChannelCapabilities
+    V2_0: true
+  Orderer: &OrdererCapabilities
+    V2_0: true
+  Application: &ApplicationCapabilities
+    V2_5: true
+
+Application: &ApplicationDefaults
+  Organizations:
+  Policies:
+    Readers:
+      Type: ImplicitMeta
+      Rule: "ANY Readers"
+    Writers:
+      Type: ImplicitMeta
+      Rule: "ANY Writers"
+    Admins:
+      Type: ImplicitMeta
+      Rule: "MAJORITY Admins"
+    LifecycleEndorsement:
+      Type: ImplicitMeta
+      Rule: "MAJORITY Endorsement"
+    Endorsement:
+      Type: ImplicitMeta
+      Rule: "MAJORITY Endorsement"
+  Capabilities:
+    <<: *ApplicationCapabilities
+
+Orderer: &OrdererDefaults
+  OrdererType: etcdraft
+  Addresses:
+    - orderer.suraksh.local:7050
+  EtcdRaft:
+    Consenters:
+      - Host: orderer.suraksh.local
+        Port: 7050
+        ClientTLSCert: organizations/ordererOrganizations/suraksh.local/orderers/orderer.suraksh.local/tls/server.crt
+        ServerTLSCert: organizations/ordererOrganizations/suraksh.local/orderers/orderer.suraksh.local/tls/server.crt
+  BatchTimeout: 1s
+  BatchSize:
+    MaxMessageCount: 10
+    AbsoluteMaxBytes: 99 MB
+    PreferredMaxBytes: 512 KB
+  Organizations:
+  Policies:
+    Readers:
+      Type: ImplicitMeta
+      Rule: "ANY Readers"
+    Writers:
+      Type: ImplicitMeta
+      Rule: "ANY Writers"
+    Admins:
+      Type: ImplicitMeta
+      Rule: "MAJORITY Admins"
+    BlockValidation:
+      Type: ImplicitMeta
+      Rule: "ANY Writers"
+
+Channel: &ChannelDefaults
+  Policies:
+    Readers:
+      Type: ImplicitMeta
+      Rule: "ANY Readers"
+    Writers:
+      Type: ImplicitMeta
+      Rule: "ANY Writers"
+    Admins:
+      Type: ImplicitMeta
+      Rule: "MAJORITY Admins"
+  Capabilities:
+    <<: *ChannelCapabilities
+
+Profiles:
+  SurakshChannel:
+    <<: *ChannelDefaults
+    Orderer:
+      <<: *OrdererDefaults
+      Organizations:
+        - *OrdererOrg
+      Capabilities: *OrdererCapabilities
+    Application:
+      <<: *ApplicationDefaults
+      Organizations:
+        - *ExamAuthority
+        - *ExamCenter
+        - *Auditor
+      Capabilities: *ApplicationCapabilities
