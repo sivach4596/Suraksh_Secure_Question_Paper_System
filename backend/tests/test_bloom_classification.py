@@ -1,5 +1,6 @@
 import asyncio
 import json
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -293,9 +294,11 @@ class BloomClassificationTests(unittest.IsolatedAsyncioTestCase):
         provider = GeminiBloomProvider(SimpleNamespace(
             gemini_api_key="synthetic", gemini_model="model-a",
             gemini_verifier_model="model-b", gemini_fallback_model=None))
-        with patch("app.services.bloom_classification.httpx.AsyncClient") as client:
+        with patch.object(provider, "check_connectivity", new=AsyncMock(return_value={"reachable": False})) as readiness, \
+             patch("app.services.bloom_classification.httpx.AsyncClient") as client:
             with self.assertRaisesRegex(GeminiTransientError, "no question content was sent"):
                 await provider.classify(QUESTION, "CLASSIFIER")
+        readiness.assert_awaited_once()
         client.assert_not_called()
 
     async def test_request_attempts_are_capped_and_invalid_requests_are_not_retried(self):
@@ -390,6 +393,8 @@ class BloomClassificationTests(unittest.IsolatedAsyncioTestCase):
             gemini_verifier_model="verifier", gemini_fallback_model=fallback,
             gemini_timeout_seconds=1, gemini_connect_timeout_seconds=1,
             gemini_request_retries=0))
+        provider._last_connectivity_result = {"reachable": False}
+        provider._last_connectivity_check_at = time.monotonic()
         with patch("app.services.bloom_classification.httpx.AsyncClient", FakeAsyncClient):
             with self.assertRaises(GeminiTransientError):
                 await provider.classify(QUESTION,"CLASSIFIER")
@@ -416,7 +421,7 @@ class BloomClassificationTests(unittest.IsolatedAsyncioTestCase):
     async def test_all_six_revised_bloom_levels_can_be_approved(self):
         for level in BLOOM_LEVELS:
             with self.subTest(level=level):
-                provider = FakeProvider([classification(level)])
+                provider = FakeProvider([classification(level), classification(level), classification(level)])
                 service = BloomClassificationService(
                     provider=provider, confidence_threshold=0.78,
                     minimum_margin=0.15, max_reclassifications=1,
@@ -424,9 +429,9 @@ class BloomClassificationTests(unittest.IsolatedAsyncioTestCase):
 
                 result = await service.classify_question({"text": QUESTION})
 
-                self.assertEqual(result["status"], "HELD")
+                self.assertEqual(result["status"], "APPROVED")
                 self.assertEqual(result["classification"]["bloom_level"], level)
-                self.assertIn("faculty review", result["hold_reason"])
+                self.assertEqual(result["validation"]["decision"], "AUTO_APPROVED")
 
     def test_structured_output_requires_grounded_evidence_and_six_scores(self):
         result, errors = validate_classification(classification("Understand"), QUESTION)
@@ -440,8 +445,8 @@ class BloomClassificationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(result)
         self.assertIn("Evidence must quote text present in the question.", errors)
 
-    async def test_high_confidence_ai_result_waits_for_explicit_faculty_review(self):
-        provider = FakeProvider([classification("Understand")])
+    async def test_high_confidence_agreeing_classifications_are_automatically_approved(self):
+        provider = FakeProvider([classification("Understand")] * 3)
         service = BloomClassificationService(
             provider=provider, confidence_threshold=0.78, minimum_margin=0.15,
             max_reclassifications=1,
@@ -449,9 +454,10 @@ class BloomClassificationTests(unittest.IsolatedAsyncioTestCase):
 
         result = await service.classify_question({"text": QUESTION})
 
-        self.assertEqual(result["status"], "HELD")
-        self.assertEqual([call[0] for call in provider.calls], ["CLASSIFIER"])
-        self.assertEqual(result["validation"]["decision"], "AWAITING_FACULTY_REVIEW")
+        self.assertEqual(result["status"], "APPROVED")
+        self.assertEqual([call[0] for call in provider.calls], ["CLASSIFIER", "VERIFIER", "RECLASSIFIER"])
+        self.assertEqual(result["validation"]["decision"], "AUTO_APPROVED")
+        self.assertEqual(result["validation"]["approval_method"], "AUTOMATIC")
 
     async def test_uncertain_result_requires_agreeing_verifier_and_reclassification(self):
         provider = FakeProvider([
@@ -467,7 +473,7 @@ class BloomClassificationTests(unittest.IsolatedAsyncioTestCase):
         result = await service.classify_question({"text": QUESTION})
 
         self.assertEqual(result["status"], "HELD")
-        self.assertIn("faculty review", result["hold_reason"])
+        self.assertEqual(result["validation"]["decision"], "HELD")
         self.assertEqual(
             [call[0] for call in provider.calls],
             ["CLASSIFIER", "VERIFIER", "RECLASSIFIER"],
@@ -507,7 +513,7 @@ class BloomClassificationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("below threshold", result["hold_reason"])
         self.assertEqual(len(provider.calls), 3)
 
-    async def test_malformed_model_results_are_held_after_bounded_calls(self):
+    async def test_malformed_initial_result_is_held_without_redundant_model_calls(self):
         malformed = classification("Understand")
         malformed["scores"]["Remember"] = 1.3
         provider = FakeProvider([malformed, malformed, malformed])
@@ -520,7 +526,7 @@ class BloomClassificationTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(result["status"], "HELD")
         self.assertFalse(result["validation"]["initial"]["valid"])
-        self.assertEqual(len(provider.calls), 3)
+        self.assertEqual(len(provider.calls), 1)
 
     async def test_gemini_http_retries_once_and_keeps_key_out_of_url(self):
         api_key = "synthetic-test-key"

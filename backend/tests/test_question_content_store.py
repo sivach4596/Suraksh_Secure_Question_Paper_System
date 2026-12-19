@@ -57,6 +57,8 @@ class Connection:
             return Result(one=self.bank_row)
         if "SELECT question_id, ordinal" in sql:
             return Result(many=[self.question_row])
+        if "FROM question_classification_attempts" in sql:
+            return Result(many=[])
         raise AssertionError("Unexpected database query")
 
 
@@ -104,7 +106,7 @@ class QuestionContentStoreTests(unittest.TestCase):
         self.question_row = (
             self.question_id, 1, 1, {}, "", {}, None, None, "Water cycle", "CLASSIFIED", 0.97,
             "APPROVED", "Understand", None, {}, None, [], "AGREED", "Understand", None, {}, None,
-            None, None, self.ciphertext, self.metadata,
+            None, None, self.ciphertext, self.metadata, None,
         )
 
     def tearDown(self):

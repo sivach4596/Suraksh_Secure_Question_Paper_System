@@ -13,9 +13,22 @@ def _face_recognition():
 
 
 def load_face_image(image_bytes: bytes):
-    return _face_recognition().load_image_file(
-        io.BytesIO(image_bytes)
-    )
+    if not image_bytes:
+        raise ValueError("No image received")
+    import numpy as np
+    from PIL import Image, ImageOps
+
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as source:
+            image = ImageOps.exif_transpose(source)
+            width, height = image.size
+            if width <= 0 or height <= 0 or width * height > 40_000_000:
+                raise ValueError("Image dimensions exceed the supported limit")
+            image = image.convert("RGB")
+            image.thumbnail((720, 720), Image.Resampling.LANCZOS)
+            return np.asarray(image)
+    except (OSError, Image.DecompressionBombError) as exc:
+        raise ValueError("Invalid or unsupported face image") from exc
 
 
 def detect_faces(image_bytes: bytes):

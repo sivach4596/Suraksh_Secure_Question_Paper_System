@@ -2,6 +2,58 @@ import random
 from collections import Counter
 
 BLOOM_LEVELS = ("Remember", "Understand", "Apply", "Analyze", "Evaluate", "Create")
+DEFAULT_BLOOM_WEIGHTS = {
+    "Remember": 10, "Understand": 20, "Apply": 30,
+    "Analyze": 20, "Evaluate": 10, "Create": 10,
+}
+
+
+def calculate_bloom_distribution(questions, count, topics=None, weights=None):
+    """Allocate a weighted target exactly, respecting approved topic-scoped supply."""
+    if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+        raise ValueError("number_of_questions must be a positive integer.")
+    weights = weights or DEFAULT_BLOOM_WEIGHTS
+    if set(weights) != set(BLOOM_LEVELS) or any(
+        isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0
+        for value in weights.values()
+    ):
+        raise ValueError("Bloom distribution weights must give a positive value for every level.")
+    topic_keys = {str(topic).casefold() for topic in (topics or [])}
+    eligible = [q for q in questions if q.get("classification_status") == "APPROVED"
+                and q.get("question_id") and q.get("bloom_level") in BLOOM_LEVELS
+                and (not topic_keys or str(q.get("topic") or "").casefold() in topic_keys)]
+    eligible = list({q["question_id"]: q for q in eligible}.values())
+    available = Counter(q["bloom_level"] for q in eligible)
+    if sum(available.values()) < count:
+        raise ValueError(
+            f"Only {sum(available.values())} distinct approved, classified questions are available "
+            f"for the selected topics; {count} requested. Approved availability by Bloom level: "
+            + ", ".join(f"{level}={available[level]}" for level in BLOOM_LEVELS) + "."
+        )
+
+    allocation = {level: 0 for level in BLOOM_LEVELS}
+    remaining = count
+    while remaining:
+        levels = [level for level in BLOOM_LEVELS if allocation[level] < available[level]]
+        weight_total = sum(float(weights[level]) for level in levels)
+        quotas = {level: remaining * float(weights[level]) / weight_total for level in levels}
+        assigned = 0
+        for level in levels:
+            amount = min(available[level] - allocation[level], int(quotas[level]))
+            allocation[level] += amount
+            assigned += amount
+        remaining -= assigned
+        if remaining:
+            order = sorted(levels, key=lambda level: (quotas[level] % 1, float(weights[level])), reverse=True)
+            for level in order:
+                if remaining == 0:
+                    break
+                if allocation[level] < available[level]:
+                    allocation[level] += 1
+                    remaining -= 1
+        if not assigned and not any(allocation[level] < available[level] for level in BLOOM_LEVELS):
+            break
+    return allocation
 
 
 def select_blueprint_questions(questions, blueprint, rng=None):
@@ -13,7 +65,12 @@ def select_blueprint_questions(questions, blueprint, rng=None):
     topics = blueprint.get("topics") or []
     if not isinstance(topics, list) or any(not isinstance(t, str) or not t.strip() for t in topics):
         raise ValueError("topics must be a list of non-empty topic names.")
-    distribution = blueprint.get("bloom_distribution") or {}
+    distribution = blueprint.get("bloom_distribution")
+    if distribution is None:
+        distribution = calculate_bloom_distribution(
+            questions, count, topics, blueprint.get("bloom_weights")
+        )
+    distribution = distribution or {}
     if not isinstance(distribution, dict) or set(distribution) - set(BLOOM_LEVELS):
         raise ValueError("bloom_distribution contains an unknown Revised Bloom level.")
     normalized = {}

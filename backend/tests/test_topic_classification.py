@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import AsyncMock
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -20,13 +21,11 @@ class TopicClassificationTests(unittest.IsolatedAsyncioTestCase):
         provider = GeminiTopicProvider(SimpleNamespace(
             gemini_api_key="synthetic", gemini_model="model-a", gemini_connect_timeout_seconds=1,
             gemini_timeout_seconds=1, gemini_request_retries=0))
-        provider.readiness_provider = SimpleNamespace(
-            circuit_breaker=SimpleNamespace(is_open=lambda: False),
-            _verified_route_for=lambda _model: False,
-        )
+        provider.readiness_provider = SimpleNamespace(ensure_model_ready=AsyncMock(return_value=False))
         with patch("app.services.topic_classification.httpx.AsyncClient") as client:
             result = await provider.classify("Do not send this question")
         self.assertEqual(result, {"topic": "", "confidence": 0, "evidence": []})
+        provider.readiness_provider.ensure_model_ready.assert_awaited_once_with("model-a")
         client.assert_not_called()
 
     async def test_heading_based_topic_is_preserved_without_ai(self):

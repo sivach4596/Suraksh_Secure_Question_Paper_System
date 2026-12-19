@@ -8,7 +8,8 @@ Pipeline:
 5. Wrap the AES key with an RSA-4096 public key.
 
 The encrypted payload is self-contained and stores nonce + ciphertext + GCM tag.
-Keys are kept outside the encrypted payload. In production, move private keys to a KMS/HSM.
+The encrypted-paper flow uses a local cryptographic provider in development. Production
+secure-paper operations remain disabled until a production encryption provider exists.
 """
 
 import base64
@@ -294,59 +295,14 @@ class SecurityManager:
             raise ValueError("Encrypted question content is not a record.")
         return value
 
-    def rewrap_metadata(self, metadata: dict, new_key_version: int) -> dict:
-        """Rewrap only a paper's AES data key; PDF ciphertext remains unchanged."""
-        updated = self.rewrap_envelope_metadata(metadata, new_key_version)
-        wrapped_hash = updated["wrapped_key_sha256"]
-        digest = self._signed_metadata_digest(
-            updated["paper_id"], updated.get("pdf_sha256_hash"), updated.get("pdf_keccak256_hash"),
-            updated["sha256_hash"], wrapped_hash, new_key_version,
-        )
-        updated["signed_payload_hash"] = digest
-        updated["ecdsa_signature"] = base64.b64encode(self.provider.sign_digest(bytes.fromhex(digest))).decode("ascii")
-        return updated
-
-    def rewrap_envelope_metadata(self, metadata: dict, new_key_version: int) -> dict:
-        """Rewrap any AES envelope metadata without changing its ciphertext or nonce."""
-        if not isinstance(metadata, dict) or not metadata.get("encrypted_aes_key"):
-            raise ValueError("Encrypted envelope metadata is missing its wrapped data key.")
-        old_version = int(metadata.get("key_version", 1))
-        new_key_version = int(new_key_version)
-        if old_version == new_key_version:
-            return dict(metadata)
-        wrapped = base64.b64decode(metadata["encrypted_aes_key"], validate=True)
-        new_wrapped = self.provider.rewrap_data_key(wrapped, old_version, new_key_version)
-        updated = dict(metadata)
-        updated["encrypted_aes_key"] = base64.b64encode(new_wrapped).decode("ascii")
-        updated["key_version"] = new_key_version
-        updated["key_wrap_algorithm"] = self.provider.key_wrap_algorithm
-        updated["wrapped_key_sha256"] = hashlib.sha256(new_wrapped).hexdigest()
-        return updated
-
-    def recover_paper(self, encrypted_bytes: bytes, metadata: dict, *, principal: dict, authorizer, audit):
-        """Restore an authorized paper without returning its plaintext DEK to an API."""
-        if not callable(authorizer) or not authorizer(principal, metadata.get("paper_id")):
-            raise PermissionError("Key recovery is not authorized.")
-        plaintext = self.decrypt_pdf(encrypted_bytes, metadata)
-        audit.record({"event": "PAPER_KEY_RECOVERY_SUCCEEDED", "actor": principal.get("sub"),
-                      "paper_id": metadata.get("paper_id"), "key_version": int(metadata.get("key_version", 1))})
-        return plaintext
-
-
 class DevelopmentKeyProvider:
-    """Local development provider with encrypted private-key files; never for production."""
+    """Internal local cryptographic provider; never used for production."""
     key_wrap_algorithm = "RSA-4096-OAEP-SHA256-DEV"
     signature_algorithm = "ECDSA-P256-SHA256-DEV"
 
-    def __init__(self, key_dir: str, master_secret: bytes, legacy_key_dirs=None,
-                 allow_legacy_migration=False):
+    def __init__(self, key_dir: str, master_secret: bytes):
         self.key_dir = Path(key_dir)
         self.master_secret = master_secret
-        self.legacy_key_dirs = [Path(path) for path in (legacy_key_dirs or []) if Path(path) != Path(key_dir)]
-        # Plaintext import is an explicit operator action. Normal application
-        # startup may verify an already-encrypted copy against a retained PEM,
-        # but it must never create or remove keys implicitly.
-        self.allow_legacy_migration = bool(allow_legacy_migration)
         if len(master_secret) < 16:
             raise ValueError("Development key secret must contain at least 16 bytes.")
         self.ecdsa_private_path = self.key_dir / "ecdsa_private.enc"
@@ -427,68 +383,37 @@ class DevelopmentKeyProvider:
                 raise RuntimeError("Invalid encrypted development key file.")
             return AESGCM(self._key(purpose)).decrypt(payload[4:16], payload[16:], purpose)
         if (self.key_dir / legacy_name).exists():
-            raise RuntimeError("Unprotected legacy private key detected; secure migration is required before use.")
+            raise RuntimeError("An unprotected private-key file is present; local crypto is unavailable.")
         raise RuntimeError("Development private key is unavailable.")
 
     def ensure_keys(self):
         entries = (
-            (self.ecdsa_private_path, self.ecdsa_public_path, "ecdsa_private.pem", b"ecdsa", lambda: ec.generate_private_key(ec.SECP256R1()), lambda key: key.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)),
-            (self.rsa_private_path, self.rsa_public_path, "rsa_private.pem", b"rsa", lambda: rsa.generate_private_key(public_exponent=65537, key_size=4096), lambda key: key.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)),
+            (self.ecdsa_private_path, self.ecdsa_public_path, "ecdsa_private.pem", b"ecdsa", lambda: ec.generate_private_key(ec.SECP256R1())),
+            (self.rsa_private_path, self.rsa_public_path, "rsa_private.pem", b"rsa", lambda: rsa.generate_private_key(public_exponent=65537, key_size=4096)),
         )
         self._ensure_secure_directory()
-        for private_path, public_path, legacy_name, purpose, generate, public_bytes in entries:
-            legacy_paths = [self.key_dir / legacy_name, *(directory / legacy_name for directory in self.legacy_key_dirs)]
-            legacy_paths = [path for path in legacy_paths if path.exists()]
-            if legacy_paths:
-                # Migrate only after validating the public/private identity and
-                # verifying the newly encrypted copy. Keep legacy bytes intact
-                # if any step fails.
-                for legacy_path in legacy_paths:
-                    self._validate_owner_and_permissions(legacy_path, repair_permissions=True)
-                legacy_bytes = legacy_paths[0].read_bytes()
-                legacy_key = serialization.load_pem_private_key(legacy_bytes, password=None)
-                legacy_public_der = legacy_key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
-                for legacy_path in legacy_paths:
-                    candidate_key = serialization.load_pem_private_key(legacy_path.read_bytes(), password=None)
-                    candidate_public_der = candidate_key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
-                    if candidate_public_der != legacy_public_der:
-                        raise RuntimeError("Conflicting legacy private keys were found; migration was refused.")
-                    sibling_public = legacy_path.with_name(legacy_name.replace("private.pem", "public.pem"))
-                    if sibling_public.exists():
-                        self._validate_owner_and_permissions(sibling_public, repair_permissions=True)
-                        sibling_key = serialization.load_pem_public_key(sibling_public.read_bytes())
-                        if sibling_key.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo) != candidate_public_der:
-                            raise RuntimeError("Legacy private key does not match its adjacent public key.")
-                if public_path.exists():
-                    stored_public = serialization.load_pem_public_key(public_path.read_bytes()).public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
-                    if legacy_public_der != stored_public:
-                        raise RuntimeError("Legacy private key does not match its public key.")
-                if not self.allow_legacy_migration and not private_path.exists():
-                    raise RuntimeError("Unprotected legacy private key detected; run the explicit development migration command.")
-                created_encrypted_copy = False
-                if private_path.exists():
-                    encrypted_key = serialization.load_pem_private_key(
-                        self._read_private(private_path, legacy_name, purpose), password=None
-                    )
-                else:
-                    self._store_private(private_path, legacy_bytes, purpose)
-                    created_encrypted_copy = True
-                    encrypted_key = serialization.load_pem_private_key(self._read_private(private_path, legacy_name, purpose), password=None)
-                if encrypted_key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo) != legacy_key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo):
-                    if created_encrypted_copy:
-                        private_path.unlink(missing_ok=True)
-                    raise RuntimeError("Encrypted legacy key verification failed.")
-                if not public_path.exists():
-                    self._atomic_write(public_path, public_bytes(legacy_key), 0o600)
+        for private_path, public_path, legacy_name, purpose, generate in entries:
+            if not private_path.exists() and (self.key_dir / legacy_name).exists():
+                raise RuntimeError("Unprotected legacy private key detected; secure local cryptography is unavailable.")
             if not private_path.exists() and public_path.exists():
                 raise RuntimeError("Public key exists without its encrypted private key.")
             if not private_path.exists():
                 key = generate()
                 private_bytes = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
                 self._store_private(private_path, private_bytes, purpose)
-                self._atomic_write(public_path, public_bytes(key), 0o600)
-        # Plaintext source files are deliberately retained. Their retirement is
-        # a separate operator action after paper dependency and backup checks.
+                public_bytes = key.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+                self._atomic_write(public_path, public_bytes, 0o600)
+                continue
+            private_key = serialization.load_pem_private_key(self._read_private(private_path, legacy_name, purpose), password=None)
+            derived_public = private_key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+            if public_path.exists():
+                self._validate_owner_and_permissions(public_path, repair_permissions=True)
+                stored_public = serialization.load_pem_public_key(public_path.read_bytes())
+                if stored_public.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo) != derived_public:
+                    raise RuntimeError("Stored public key does not match its encrypted private key.")
+            else:
+                public_bytes = private_key.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+                self._atomic_write(public_path, public_bytes, 0o600)
         self._load_manifest_or_initialize()
 
     def _manifest(self):
@@ -534,38 +459,6 @@ class DevelopmentKeyProvider:
             return self.rsa_private_path, self.rsa_public_path
         return self.key_dir / f"rsa_private_v{version}.enc", self.key_dir / f"rsa_public_v{version}.pem"
 
-    def _write_manifest(self):
-        self._atomic_write(self.manifest_path, json.dumps(self._manifest(), sort_keys=True).encode(), 0o600)
-
-    def rotate_wrapping_key(self):
-        """Create and verify a new version before atomically making it active."""
-        version = max(self._rsa_versions) + 1
-        private_path, public_path = self._rsa_paths(version)
-        key = rsa.generate_private_key(public_exponent=65537, key_size=4096)
-        private_bytes = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
-        public_bytes = key.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
-        self._store_private(private_path, private_bytes, f"rsa:{version}".encode())
-        self._atomic_write(public_path, public_bytes, 0o600)
-        self._rsa_versions[version] = (private_path, public_path)
-        test_key = AESGCM.generate_key(bit_length=256)
-        wrapped = self.wrap_data_key(test_key, key_version=version)
-        if self.unwrap_data_key(wrapped, key_version=version) != test_key:
-            self._rsa_versions.pop(version)
-            private_path.unlink(missing_ok=True)
-            public_path.unlink(missing_ok=True)
-            raise RuntimeError("New wrapping key failed its verification check.")
-        previous_active = self._active_rsa_version
-        self._active_rsa_version = version
-        try:
-            self._write_manifest()
-        except Exception:
-            self._active_rsa_version = previous_active
-            self._rsa_versions.pop(version, None)
-            private_path.unlink(missing_ok=True)
-            public_path.unlink(missing_ok=True)
-            raise
-        return version
-
     def _load_private(self, path, legacy, purpose):
         return serialization.load_pem_private_key(self._read_private(path, legacy, purpose), password=None)
 
@@ -591,56 +484,12 @@ class DevelopmentKeyProvider:
     def verify_digest(self, signature, digest): return self.load_ecdsa_public().verify(signature, digest, ec.ECDSA(hashes.SHA256()))
     def wrap_data_key(self, key, key_version=None): return self.load_rsa_public(key_version).encrypt(key, padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None))
     def unwrap_data_key(self, key, key_version=None): return self.load_rsa_private(key_version).decrypt(key, padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None))
-    def rewrap_data_key(self, wrapped_key, old_version, new_version):
-        plaintext_data_key = self.unwrap_data_key(wrapped_key, key_version=old_version)
-        return self.wrap_data_key(plaintext_data_key, key_version=new_version)
-
-
-class KmsKeyProvider:
-    """KMS/HSM adapter boundary. No cloud integration is enabled without an adapter."""
-    key_wrap_algorithm = "KMS-ENVELOPE"
-    signature_algorithm = "KMS-ECDSA-P256-SHA256"
-
-    def __init__(self, adapter=None): self.adapter = adapter
-    def _require(self):
-        if self.adapter is None:
-            raise RuntimeError("No KMS/HSM adapter is configured; secure paper operations are disabled.")
-        return self.adapter
-    def ensure_keys(self):
-        adapter = self._require()
-        adapter.ensure_keys()
-    @property
-    def active_wrapping_key_version(self): return self._require().active_wrapping_key_version
-    def sign_digest(self, digest): return self._require().sign_digest(digest)
-    def verify_digest(self, signature, digest): return self._require().verify_digest(signature, digest)
-    def wrap_data_key(self, key, key_version=None): return self._require().encrypt_data_key(key, key_version=key_version)
-    def unwrap_data_key(self, key, key_version=None): return self._require().decrypt_data_key(key, key_version=key_version)
-    def rewrap_data_key(self, wrapped_key, old_version, new_version):
-        return self._require().rewrap_data_key(wrapped_key, old_version, new_version)
-    def rotate_wrapping_key(self): return self._require().rotate_wrapping_key()
-    def load_ecdsa_private(self): raise RuntimeError("KMS signing keys are non-exportable.")
-    def load_ecdsa_public(self): return self._require().load_ecdsa_public()
-    def load_rsa_private(self): raise RuntimeError("KMS unwrap keys are non-exportable.")
-    def load_rsa_public(self): return self._require().load_rsa_public()
-
-
-def create_key_provider(app_env: str, provider_name: str | None, development_secret: bytes | None,
-                       key_dir: str, kms_adapter=None, legacy_key_dirs=None):
-    """Select a key provider without ever falling back from production to local files."""
+def create_envelope_crypto_provider(app_env: str, development_secret: bytes | None, key_dir: str):
+    """Create the internal local crypto provider; production fails closed."""
     if app_env not in {"development", "production"}:
         raise RuntimeError("APP_ENV must be development or production.")
-    selected = provider_name or ("development" if app_env == "development" else "kms")
-    if app_env == "production" and selected != "kms":
-        raise RuntimeError("Production requires the KMS/HSM provider; local development keys are forbidden.")
-    if selected == "development":
-        if app_env != "development":
-            raise RuntimeError("Production requires the KMS/HSM provider; local development keys are forbidden.")
-        if not development_secret:
-            raise RuntimeError("DEVELOPMENT_KEY_SECRET is required for encrypted local development keys.")
-        return DevelopmentKeyProvider(key_dir, development_secret, legacy_key_dirs=legacy_key_dirs)
-    if selected == "kms":
-        provider = KmsKeyProvider(kms_adapter)
-        if app_env == "production":
-            provider._require()
-        return provider
-    raise RuntimeError("Unsupported key provider selection.")
+    if app_env == "production":
+        raise RuntimeError("Secure paper operations are unavailable in production without a production crypto provider.")
+    if not development_secret:
+        raise RuntimeError("DEVELOPMENT_KEY_SECRET is required for local encrypted key files.")
+    return DevelopmentKeyProvider(key_dir, development_secret)

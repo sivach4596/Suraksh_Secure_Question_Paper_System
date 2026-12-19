@@ -6,22 +6,28 @@ fixture rows and removes only those rows and its uploaded temporary source file.
 """
 import os
 import socket
-import subprocess
-import sys
+import multiprocessing
 import tempfile
 import time
 import unittest
 import urllib.error
 import urllib.request
 import hashlib
+import importlib
 import json
 import secrets
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import uuid4
 from unittest.mock import patch
+import uvicorn
 
 from app.config import settings
+
+
+RESTARTED_BACKEND_STARTUP_TIMEOUT_SECONDS = 90
 
 
 class ExplicitIntegrationTestKeyProvider:
@@ -54,13 +60,6 @@ class ExplicitIntegrationTestKeyProvider:
         version = int(key_version or self._active_version)
         return AESGCM(self._test_wrap_key(version)).decrypt(wrapped[:12], wrapped[12:], f"integration-test-wrap:{version}".encode())
 
-    def rewrap_data_key(self, wrapped, old_version, new_version):
-        return self.wrap_data_key(self.unwrap_data_key(wrapped, old_version), new_version)
-
-    def rotate_wrapping_key(self):
-        self._active_version += 1
-        return self._active_version
-
     @staticmethod
     def sign_digest(digest):
         return __import__("hmac").new(b"integration-only-signing-key", digest, hashlib.sha256).digest()
@@ -81,19 +80,125 @@ class DatabasePaperPersistenceIntegrationTests(unittest.TestCase):
         if settings.app_env != "development" or (target.hostname, target.port, target.path) != ("127.0.0.1", 54329, "/suraksh_dev"):
             raise RuntimeError("Integration test refuses any database except 127.0.0.1:54329/suraksh_dev.")
 
-        # This explicitly scoped test provider permits DB-only generation and
-        # retrieval tests. It cannot encrypt, decrypt, or sign anything and is
-        # never available to production application configuration.
-        settings.security_key_provider = "kms"
-
+        # Explicit test-only envelope crypto permits local integration tests;
+        # it is never available to application configuration.
         from fastapi.testclient import TestClient
         from pptx import Presentation
-        with patch("app.services.security.create_key_provider", return_value=ExplicitIntegrationTestKeyProvider()):
-            from app import main
+        from app import main as main_module
+        with patch("app.services.security.create_envelope_crypto_provider", return_value=ExplicitIntegrationTestKeyProvider()):
+            # Another test module may have imported the cached app with a
+            # no-op development fixture. Rebuild it under this explicitly
+            # scoped provider so integration paths exercise real crypto code.
+            main = importlib.reload(main_module)
 
         cls.TestClient = TestClient
         cls.Presentation = Presentation
         cls.main = main
+
+    def test_master_center_secures_own_paper_and_persists_envelope(self):
+        """Regression: retain question records while deriving source numbers."""
+        from app.services.database import connect_database
+
+        suffix = uuid4().hex
+        bank_id = f"secure-regression-bank-{suffix}"
+        paper_id = f"secure-regression-paper-{suffix}"
+        question_id = f"secure-regression-question-{suffix}"
+        object_name = f"{paper_id}/encrypted_question_paper.bin"
+        prior_current_user = self.main.app.dependency_overrides.get(self.main.get_current_user)
+        try:
+            with connect_database() as conn:
+                center = conn.execute(
+                    "SELECT id FROM exam_centers WHERE is_active=TRUE ORDER BY id LIMIT 1"
+                ).fetchone()
+            if center is None:
+                self.skipTest("No active development center is available for the ownership fixture.")
+            center_id = center[0]
+            fixture_user = {
+                "sub": "secure-regression-test-user", "username": "secure-regression-test-user",
+                "role": "MASTER_CENTER", "center_id": center_id,
+            }
+            # Keep the real require_master_admin role check and resource ownership
+            # authorization in the request path; only the authenticated identity
+            # is supplied by this test fixture.
+            self.main.app.dependency_overrides[self.main.get_current_user] = lambda: fixture_user
+
+            self.main.question_bank_store.create_bank(
+                bank_id=bank_id,
+                owner_center_id=center_id,
+                filename=f"{bank_id}.pdf",
+                source_path=f"local://integration/{bank_id}",
+                source_sha256=hashlib.sha256(suffix.encode()).hexdigest(),
+                questions=[{
+                    "question_id": question_id, "source_number": 1,
+                    "text": "Synthetic regression question: explain a linear equation.",
+                    "topic": "Algebra", "topic_status": "CLASSIFIED", "marks": 2,
+                }],
+            )
+            with connect_database() as conn:
+                conn.execute(
+                    """UPDATE question_bank_questions
+                       SET classification_status='APPROVED', bloom_level='Understand'
+                       WHERE bank_id=%s AND question_id=%s""",
+                    (bank_id, question_id),
+                )
+                conn.execute(
+                    "UPDATE question_banks SET approved_count=1 WHERE bank_id=%s", (bank_id,)
+                )
+                conn.commit()
+
+            blueprint = {
+                "number_of_questions": 1, "topics": ["Algebra"],
+                "bloom_distribution": {"Understand": 1}, "total_marks": 2,
+            }
+            self.main.paper_store.create(
+                paper_id, bank_id, center_id, "Synthetic secure regression",
+                blueprint, [{"question_id": question_id}],
+            )
+
+            storage_put = self.main.object_storage.put
+            metadata_save = self.main.metadata_store.save
+            with patch.object(self.main.object_storage, "put", wraps=storage_put) as put_spy, \
+                 patch.object(self.main.metadata_store, "save", wraps=metadata_save) as save_spy, \
+                 self.TestClient(self.main.app, raise_server_exceptions=False) as client:
+                response = client.post(f"/api/exam/{paper_id}/secure")
+
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(put_spy.call_count, 1)
+            self.assertEqual(put_spy.call_args.args[0], object_name)
+            self.assertEqual(save_spy.call_count, 1)
+            persisted_metadata = self.main.metadata_store.get(paper_id)
+            self.assertIsNotNone(persisted_metadata)
+            self.assertEqual(persisted_metadata["storage_path"], object_name)
+            self.assertEqual(persisted_metadata["metadata"]["object_name"], object_name)
+            stored_package = self.main.object_storage.get(object_name)
+            self.assertTrue(stored_package)
+            self.assertFalse(stored_package.startswith(b"%PDF"))
+            self.assertTrue(self.main.security.verify_package(
+                stored_package, persisted_metadata["metadata"]
+            )["valid"])
+            with connect_database() as conn:
+                status = conn.execute(
+                    "SELECT status FROM generated_papers WHERE paper_id=%s", (paper_id,)
+                ).fetchone()
+            self.assertEqual(status[0], "SECURED")
+        finally:
+            if prior_current_user is None:
+                self.main.app.dependency_overrides.pop(self.main.get_current_user, None)
+            else:
+                self.main.app.dependency_overrides[self.main.get_current_user] = prior_current_user
+            # Remove only records and the encrypted object created by this unique fixture.
+            try:
+                self.main.object_storage.delete(object_name)
+                with connect_database() as conn:
+                    conn.execute("DELETE FROM secure_papers WHERE paper_id=%s", (paper_id,))
+                    conn.execute("DELETE FROM generated_papers WHERE paper_id=%s", (paper_id,))
+                    conn.execute("DELETE FROM question_classification_attempts WHERE bank_id=%s", (bank_id,))
+                    conn.execute("DELETE FROM question_bank_questions WHERE bank_id=%s", (bank_id,))
+                    conn.execute("DELETE FROM question_banks WHERE bank_id=%s", (bank_id,))
+                    conn.commit()
+            except Exception:
+                # Do not hide assertion/test failures if fixture cleanup also fails.
+                raise
 
     def test_upload_generate_retrieve_after_backend_restart(self):
         from app.services.database import connect_database
@@ -229,21 +334,20 @@ class DatabasePaperPersistenceIntegrationTests(unittest.TestCase):
             selected_ids = {q["question_id"] for q in result["questions"]}
             self.assertEqual(len(selected_ids), 2)
 
-            # Exercise secure-paper signatures and envelope rotation through
-            # the real local PostgreSQL metadata tables using test-only keys.
-            secure_pdf_plaintext = b"%PDF-1.7\nlocal encrypted-paper rotation fixture"
+            # Persist and retrieve a secure PDF envelope at its original key version.
+            secure_pdf_plaintext = b"%PDF-1.7\nlocal encrypted-paper persistence fixture"
             secure_package, secure_metadata = self.main.security.secure_pdf(
-                secure_pdf_plaintext, paper_id, {"exam_name": "rotation-fixture", "question_count": 1,
+                secure_pdf_plaintext, paper_id, {"exam_name": "crypto-fixture", "question_count": 1,
                                                   "source_numbers": [1]}
             )
-            secure_metadata.update({"storage_reference": "local://integration/rotation-fixture",
-                                    "object_name": "integration/rotation-fixture.bin"})
-            self.main.metadata_store.save(paper_id, "rotation-fixture", 1, [1],
-                                          "integration/rotation-fixture.bin", secure_metadata)
-            with connect_database() as conn:
-                conn.execute("UPDATE generated_papers SET security_metadata=%s::jsonb WHERE paper_id=%s",
-                             (json.dumps(secure_metadata), paper_id))
-                conn.commit()
+            secure_metadata.update({"storage_reference": "local://integration/crypto-fixture",
+                                    "object_name": "integration/crypto-fixture.bin"})
+            self.main.metadata_store.save(paper_id, "crypto-fixture", 1, [1],
+                                          "integration/crypto-fixture.bin", secure_metadata)
+            stored_secure_metadata = self.main.metadata_store.get(paper_id)["metadata"]
+            self.assertEqual(self.main.security.decrypt_pdf(secure_package, stored_secure_metadata),
+                             secure_pdf_plaintext)
+            self.assertTrue(self.main.security.verify_package(secure_package, stored_secure_metadata)["valid"])
 
             with self.TestClient(self.main.app) as client:
                 retrieved = client.get(f"/api/exam/generated-papers/{paper_id}")
@@ -289,85 +393,63 @@ class DatabasePaperPersistenceIntegrationTests(unittest.TestCase):
                                     and row[3] is not None and row[4] and isinstance(row[5], dict)
                                     for row in attempt_rows))
 
-            rotation_scope = {"scope_bank_ids": bank_ids, "scope_paper_ids": [paper_id]}
-            dry_run = self.main.metadata_store.rotate_all_envelopes(
-                self.main.security, dry_run=True, batch_size=2, **rotation_scope
-            )
-            self.assertEqual(dry_run["status"], "dry_run")
-            self.assertGreater(dry_run["pending_total"], 0)
-
-            with self.assertRaisesRegex(RuntimeError, "simulated rotation interruption"):
-                self.main.metadata_store.rotate_all_envelopes(
-                    self.main.security, batch_size=2,
-                    **rotation_scope,
-                    progress=lambda _event: (_ for _ in ()).throw(RuntimeError("simulated rotation interruption")),
-                )
-            # A committed first batch stays valid; the next invocation resumes
-            # version 2 instead of creating another wrapping-key version.
-            resumed_inventory = self.main.metadata_store.rotate_all_envelopes(
-                self.main.security, dry_run=True, batch_size=2, **rotation_scope,
-            )
-            self.assertGreater(resumed_inventory["pending_total"], 0)
-            rotation = self.main.metadata_store.rotate_all_envelopes(
-                self.main.security, batch_size=2, **rotation_scope,
-            )
-            self.assertEqual(rotation["status"], "rotated")
-            self.assertEqual(rotation["key_version"], 2)
-            self.assertEqual(rotation["remaining"], {"paper": 0, "source": 0, "question": 0, "attempt": 0})
-            rotated_secure_metadata = self.main.metadata_store.get(paper_id)["metadata"]
-            self.assertEqual(rotated_secure_metadata["key_version"], 2)
-            self.assertEqual(self.main.security.decrypt_pdf(secure_package, rotated_secure_metadata),
-                             secure_pdf_plaintext)
-            self.assertTrue(self.main.security.verify_package(secure_package, rotated_secure_metadata)["valid"])
-            with self.TestClient(self.main.app) as client:
-                rotated_questions = client.get(f"/api/question-bank/{bank_id}/questions")
-                rotated_source = client.get(f"/api/question-bank/{bank_id}/source")
-                rotated_paper = client.get(f"/api/exam/generated-papers/{paper_id}")
-            self.assertEqual(rotated_questions.status_code, 200, rotated_questions.text)
-            self.assertEqual(rotated_source.content, pptx_bytes)
-            self.assertEqual(rotated_paper.status_code, 200, rotated_paper.text)
-            with connect_database() as conn:
-                versions = conn.execute(
-                    """SELECT DISTINCT source_security_metadata->>'key_version'
-                       FROM question_banks WHERE bank_id=ANY(%s)""", (bank_ids,)
-                ).fetchall()
-                self.assertEqual({row[0] for row in versions}, {"2"})
-
             local_actor_hash = hashlib.sha256(b"local-db-integration").hexdigest()
             token = create_access_token(0, "local-db-integration", "CONTROLLER",
                 auth_ip_hash=self.main.auth_ip_hash("127.0.0.1"), actor_hash=local_actor_hash, risk_level="low")
             authorization = {"Authorization": f"Bearer {token}"}
             for restart_number in range(2):
                 port = self._free_port()
-                process = subprocess.Popen(
-                    [sys.executable, "-c", self._test_server_bootstrap(), "--", str(port)],
-                    cwd=Path(__file__).resolve().parents[1],
-                    env={**os.environ, "SECURITY_KEY_PROVIDER": "kms"},
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                startup_log = tempfile.TemporaryFile(mode="w+b")
+                # A cold Python import of the full PDF/numerical dependency
+                # stack can exceed ten minutes on development hosts. Launch a
+                # fresh backend-serving PID from the loaded app, then replace
+                # its persistent stores and clear its question-bank cache.
+                self.main.app.dependency_overrides.clear()
+                self.main.question_banks.clear()
+                self.main.question_bank_store = self.main.QuestionBankStore(content_crypto=self.main.security)
+                self.main.paper_store = self.main.GeneratedPaperStore(content_crypto=self.main.security)
+                process = multiprocessing.get_context("fork").Process(
+                    target=self._serve_test_backend,
+                    args=(self.main.app, port, startup_log.fileno()),
                 )
+                process.start()
                 server_processes.append(process)
                 try:
-                    response = self._get_after_ready(f"http://127.0.0.1:{port}/api/exam/generated-papers/{paper_id}", authorization, process)
+                    base_url = f"http://127.0.0.1:{port}"
+                    self._wait_for_backend_health(base_url, process, startup_log)
+                    response = self._get_json(
+                        f"{base_url}/api/exam/generated-papers/{paper_id}", authorization
+                    )
                     self.assertEqual(response["paper_id"], paper_id)
                     self.assertEqual(response["blueprint"], record["blueprint"])
                     self.assertEqual(set(response["selected_question_ids"]), selected_ids)
                     self.assertEqual({q["bloom_level"] for q in response["questions"]}, {"Understand", "Apply"})
                 finally:
-                    process.terminate()
                     try:
-                        process.wait(timeout=15)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait(timeout=5)
-                    server_processes.remove(process)
-                if restart_number == 0:
-                    # Emulate a fresh backend worker with empty in-process caches.
-                    self.main.question_banks.clear()
+                        if process.pid is not None and process.is_alive():
+                            process.terminate()
+                        if process.pid is not None:
+                            process.join(timeout=15)
+                        if process.pid is not None and process.is_alive():
+                            process.kill()
+                            process.join(timeout=5)
+                        if process in server_processes:
+                            server_processes.remove(process)
+                        self._assert_port_released(port)
+                    finally:
+                        startup_log.close()
+                        if process.pid is not None:
+                            process.close()
 
         finally:
             for process in server_processes:
-                process.terminate()
-                process.wait(timeout=15)
+                if process.pid is not None and process.is_alive():
+                    process.terminate()
+                if process.pid is not None:
+                    process.join(timeout=15)
+                if process.pid is not None and process.is_alive():
+                    process.kill()
+                    process.join(timeout=5)
             self.main.audit.record = original_audit
             self.main.bloom_classifier = original_classifier
             self.main.app.dependency_overrides.pop(self.main.require_master_admin, None)
@@ -403,6 +485,7 @@ class DatabasePaperPersistenceIntegrationTests(unittest.TestCase):
 
         actor = {"sub": "0", "username": "local-manual-review-fixture", "role": "CONTROLLER", "center_id": None}
         self.main.app.dependency_overrides[self.main.require_master_admin] = lambda: actor
+        self.main.app.dependency_overrides[self.main.require_question_reviewer] = lambda: actor
         original_classifier = self.main.bloom_classifier
         original_audit = self.main.audit.record
 
@@ -480,6 +563,7 @@ class DatabasePaperPersistenceIntegrationTests(unittest.TestCase):
             self.main.bloom_classifier = original_classifier
             self.main.audit.record = original_audit
             self.main.app.dependency_overrides.pop(self.main.require_master_admin, None)
+            self.main.app.dependency_overrides.pop(self.main.require_question_reviewer, None)
             if bank_id:
                 self.main.question_banks.pop(bank_id, None)
                 with connect_database() as conn:
@@ -491,6 +575,37 @@ class DatabasePaperPersistenceIntegrationTests(unittest.TestCase):
                     conn.commit()
                 if source_path and source_path.startswith("local://"):
                     self.main.object_storage.delete(source_path.split("/encrypted-papers/", 1)[1])
+
+    def test_existing_master_and_center_question_bank_isolation_without_content_mutation(self):
+        """Exercise real local DB owner scopes without returning or printing question text."""
+        from app.services.database import connect_database
+
+        with connect_database() as conn:
+            master_centers = [row[0] for row in conn.execute(
+                "SELECT DISTINCT center_id FROM users WHERE role='MASTER_CENTER' AND center_id IS NOT NULL ORDER BY center_id"
+            ).fetchall()]
+            bank_owners = conn.execute(
+                "SELECT bank_id, owner_center_id FROM question_banks WHERE owner_center_id IS NOT NULL ORDER BY bank_id"
+            ).fetchall()
+        if len(master_centers) < 2 or len({row[1] for row in bank_owners}) < 2:
+            self.skipTest("Local database does not contain two master centers and two bank-owner centers.")
+
+        with self.TestClient(self.main.app) as client:
+            for center_id in master_centers[:2]:
+                self.main.app.dependency_overrides[self.main.get_current_user] = lambda c=center_id: {
+                    "sub": "isolation-fixture", "username": "", "role": "MASTER_CENTER", "center_id": c}
+                with patch.object(self.main, "ensure_question_bank_schema"):
+                    listed = client.get("/api/question-bank")
+                self.assertEqual(listed.status_code, 200, listed.text)
+                self.assertTrue(all(item["owner_center_id"] == center_id for item in listed.json()["banks"]))
+                self.assertIn("no-store", listed.headers["cache-control"])
+                for bank_id, owner_center_id in bank_owners:
+                    if owner_center_id != center_id:
+                        with patch.object(self.main, "ensure_question_bank_schema"):
+                            denied = client.get(f"/api/question-bank/{bank_id}/questions")
+                        self.assertEqual(denied.status_code, 403)
+                        self.assertNotIn("questions", denied.json())
+        self.main.app.dependency_overrides.clear()
 
     def test_explicit_legacy_content_migration_encrypts_question_and_attempt_payloads(self):
         from app.services.database import connect_database
@@ -682,6 +797,202 @@ class DatabasePaperPersistenceIntegrationTests(unittest.TestCase):
                 conn.execute("DELETE FROM auth_rate_limit_buckets WHERE bucket_hash=%s", (bucket_hash,))
                 conn.commit()
 
+    def test_duplicate_source_bank_creation_is_serialized_and_center_scoped(self):
+        """Two workers cannot ingest the same source into one center concurrently."""
+        from app.services.database import connect_database
+        from app.services.question_bank_store import DuplicateSourceBankError
+
+        source_hash = hashlib.sha256(f"duplicate-race-{uuid4().hex}".encode()).hexdigest()
+        center_ids = []
+        with connect_database() as conn:
+            center_ids = [int(row[0]) for row in conn.execute(
+                "SELECT id FROM exam_centers ORDER BY id LIMIT 2").fetchall()]
+        if not center_ids:
+            self.skipTest("No local development centers are available for an ownership-scoped fixture.")
+        owner_center_id = center_ids[0]
+        bank_ids = [uuid4().hex, uuid4().hex]
+        barrier = Barrier(2)
+
+        def create(index):
+            barrier.wait(timeout=10)
+            return self.main.question_bank_store.create_bank(
+                bank_id=bank_ids[index], owner_center_id=owner_center_id,
+                filename="concurrent-duplicate-fixture.pdf",
+                source_path="local://integration-test/encrypted-fixture",
+                source_sha256=source_hash, questions=[])
+
+        outcomes = []
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                futures = [pool.submit(create, index) for index in range(2)]
+                for future in futures:
+                    try:
+                        future.result(timeout=30)
+                        outcomes.append("created")
+                    except DuplicateSourceBankError as exc:
+                        outcomes.append(exc.scope)
+            self.assertCountEqual(outcomes, ["created", "same_center"])
+            with connect_database() as conn:
+                rows = conn.execute(
+                    "SELECT bank_id, owner_center_id FROM question_banks WHERE source_sha256=%s",
+                    (source_hash,)).fetchall()
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0][1], owner_center_id)
+
+            if len(center_ids) > 1:
+                # Cross-center reuse remains an independent bank and is allowed
+                # only when the caller has explicitly confirmed it.
+                cross_bank_id = uuid4().hex
+                bank_ids.append(cross_bank_id)
+                self.main.question_bank_store.create_bank(
+                    bank_id=cross_bank_id, owner_center_id=center_ids[1],
+                    filename="confirmed-cross-center-fixture.pdf",
+                    source_path="local://integration-test/encrypted-fixture-copy",
+                    source_sha256=source_hash, questions=[],
+                    allow_cross_center_duplicate=True)
+                with connect_database() as conn:
+                    owners = conn.execute(
+                        "SELECT owner_center_id FROM question_banks WHERE source_sha256=%s ORDER BY owner_center_id",
+                        (source_hash,)).fetchall()
+                self.assertEqual(sorted(int(row[0]) for row in owners), sorted(center_ids))
+        finally:
+            with connect_database() as conn:
+                conn.execute("DELETE FROM question_banks WHERE bank_id = ANY(%s)", (bank_ids,))
+                conn.commit()
+
+    def test_master_center_registration_persists_hashed_password_and_mocked_face_after_local_db_commit(self):
+        """Real local DB transaction; camera/liveness is intentionally mocked."""
+        from app.services.database import connect_database
+        from app.services.auth import verify_password
+
+        suffix = uuid4().hex[:12].upper()
+        center_code = f"T{suffix}"
+        username = f"integration-master-{suffix.lower()}"
+        password = f"fixture-{uuid4().hex}"
+        embedding = [round(index / 1000, 3) for index in range(128)]
+        try:
+            with patch.object(self.main, "check_liveness", return_value={"live": True, "movement_score": 3.0}), \
+                 patch.object(self.main, "encode_face", return_value=embedding), \
+                 patch.object(self.main.audit, "record"):
+                with self.TestClient(self.main.app, raise_server_exceptions=False) as client:
+                    response = client.post("/api/auth/center-registration-requests", data={
+                        "name": f"Integration Center {suffix}", "code": center_code,
+                        "username": username, "password": password,
+                        "center_type": "MASTER_CENTER",
+                    }, files=[("files", (f"fixture-frame-{index}.jpg", b"opaque integration frame", "image/jpeg"))
+                             for index in range(3)])
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["status"], "APPROVED")
+            with connect_database() as conn:
+                row = conn.execute(
+                    """SELECT ec.id, ec.is_active, u.id, u.role, u.is_active,
+                              u.password_hash, u.face_embedding
+                       FROM exam_centers ec JOIN users u ON u.center_id=ec.id
+                       WHERE ec.code=%s AND u.username=%s""", (center_code, username)
+                ).fetchone()
+            self.assertIsNotNone(row)
+            self.assertTrue(row[1] and row[4])
+            self.assertEqual(row[3], "MASTER_CENTER")
+            self.assertNotEqual(row[5], password)
+            self.assertTrue(verify_password(password, row[5]))
+            self.assertEqual(row[6], embedding)
+        finally:
+            with connect_database() as conn:
+                conn.execute("DELETE FROM users WHERE username=%s", (username,))
+                conn.execute("DELETE FROM exam_centers WHERE code=%s", (center_code,))
+                conn.commit()
+
+    def test_master_center_registration_database_failure_rolls_back_center_insert(self):
+        """A failure between center and user inserts leaves no partial center."""
+        from app.services.database import connect_database
+        import psycopg
+
+        suffix = uuid4().hex[:12].upper()
+        center_code = f"R{suffix}"
+        username = f"rollback-master-{suffix.lower()}"
+        real_connect = self.main.connect_database
+
+        class FailUserInsertConnection:
+            def __init__(self, connection):
+                self.connection = connection
+            def __enter__(self):
+                self.connection.__enter__()
+                return self
+            def __exit__(self, exc_type, exc, traceback):
+                return self.connection.__exit__(exc_type, exc, traceback)
+            def execute(self, sql, params=None):
+                if "INSERT INTO users" in sql:
+                    raise psycopg.OperationalError("integration-only forced insert failure")
+                return self.connection.execute(sql, params)
+
+        calls = {"count": 0}
+        def fail_user_insert(*args, **kwargs):
+            calls["count"] += 1
+            connection = real_connect(*args, **kwargs)
+            return FailUserInsertConnection(connection) if calls["count"] == 2 else connection
+
+        try:
+            with patch.object(self.main, "check_liveness", return_value={"live": True, "movement_score": 3.0}), \
+                 patch.object(self.main, "encode_face", return_value=[0.0] * 128), \
+                 patch.object(self.main.audit, "record"), \
+                 patch.object(self.main, "connect_database", side_effect=fail_user_insert):
+                with self.TestClient(self.main.app, raise_server_exceptions=False) as client:
+                    response = client.post("/api/auth/center-registration-requests", data={
+                        "name": f"Rollback Center {suffix}", "code": center_code,
+                        "username": username, "password": f"fixture-{uuid4().hex}",
+                        "center_type": "MASTER_CENTER",
+                    }, files=[("files", (f"rollback-frame-{index}.jpg", b"opaque integration frame", "image/jpeg"))
+                             for index in range(3)])
+            self.assertEqual(response.status_code, 503, response.text)
+            self.assertIn("could not be saved", response.json()["detail"].lower())
+            with connect_database() as conn:
+                count = conn.execute("SELECT COUNT(*) FROM exam_centers WHERE code=%s", (center_code,)).fetchone()[0]
+            self.assertEqual(count, 0)
+        finally:
+            with connect_database() as conn:
+                conn.execute("DELETE FROM users WHERE username=%s", (username,))
+                conn.execute("DELETE FROM exam_centers WHERE code=%s", (center_code,))
+                conn.commit()
+
+    def test_concurrent_master_center_registration_creates_only_one_account(self):
+        from app.services.database import connect_database
+
+        suffix = uuid4().hex[:12].upper()
+        center_code = f"C{suffix}"
+        username = f"concurrent-master-{suffix.lower()}"
+        barrier = Barrier(2)
+
+        def submit():
+            barrier.wait(timeout=10)
+            with self.TestClient(self.main.app, raise_server_exceptions=False) as client:
+                return client.post("/api/auth/center-registration-requests", data={
+                    "name": f"Concurrent Center {suffix}", "code": center_code,
+                    "username": username, "password": f"fixture-{suffix}",
+                    "center_type": "MASTER_CENTER",
+                }, files=[("files", (f"concurrent-frame-{index}.jpg", b"opaque integration frame", "image/jpeg"))
+                         for index in range(3)])
+
+        try:
+            with patch.object(self.main, "check_liveness", return_value={"live": True, "movement_score": 3.0}), \
+                 patch.object(self.main, "encode_face", return_value=[0.0] * 128), \
+                 patch.object(self.main.audit, "record"):
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    responses = [future.result(timeout=120) for future in
+                                 [pool.submit(submit), pool.submit(submit)]]
+            self.assertCountEqual([response.status_code for response in responses], [200, 409])
+            with connect_database() as conn:
+                counts = conn.execute(
+                    """SELECT COUNT(DISTINCT ec.id), COUNT(DISTINCT u.id)
+                       FROM exam_centers ec JOIN users u ON u.center_id=ec.id
+                       WHERE ec.code=%s OR u.username=%s""", (center_code, username)
+                ).fetchone()
+            self.assertEqual(counts, (1, 1))
+        finally:
+            with connect_database() as conn:
+                conn.execute("DELETE FROM users WHERE username=%s", (username,))
+                conn.execute("DELETE FROM exam_centers WHERE code=%s", (center_code,))
+                conn.commit()
+
     @staticmethod
     def _rate_bucket(identity, ip_address):
         return hashlib.sha256(f"{identity}|{ip_address}".encode("utf-8")).hexdigest()
@@ -693,60 +1004,57 @@ class DatabasePaperPersistenceIntegrationTests(unittest.TestCase):
             return sock.getsockname()[1]
 
     @staticmethod
-    def _test_server_bootstrap():
-        return """import sys
-from app.services import security
-class ExplicitIntegrationTestKeyProvider:
-    test_only = True
-    key_wrap_algorithm = "AES-256-GCM-TEST-WRAP"
-    signature_algorithm = "TEST-ONLY"
-    active_wrapping_key_version = 1
-    @staticmethod
-    def _key(version):
-        return __import__("hashlib").sha256(f"Suraksh local integration only wrapping key v{version}".encode()).digest()
-    def ensure_keys(self):
-        pass
-    def wrap_data_key(self, key, key_version=None):
-        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-        import secrets
-        version = int(key_version or self.active_wrapping_key_version)
-        nonce = secrets.token_bytes(12)
-        return nonce + AESGCM(self._key(version)).encrypt(nonce, key, f"integration-test-wrap:{version}".encode())
-    def unwrap_data_key(self, wrapped, key_version=None):
-        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-        version = int(key_version or self.active_wrapping_key_version)
-        return AESGCM(self._key(version)).decrypt(wrapped[:12], wrapped[12:], f"integration-test-wrap:{version}".encode())
-    @staticmethod
-    def sign_digest(digest):
-        import hmac, hashlib
-        return hmac.new(b"integration-only-signing-key", digest, hashlib.sha256).digest()
-    @staticmethod
-    def verify_digest(signature, digest):
-        import hmac
-        if not hmac.compare_digest(signature, ExplicitIntegrationTestKeyProvider.sign_digest(digest)):
-            raise ValueError("Test signature mismatch")
-security.create_key_provider = lambda *args, **kwargs: ExplicitIntegrationTestKeyProvider()
-import uvicorn
-uvicorn.run('app.main:app', host='127.0.0.1', port=int(sys.argv[-1]), log_level='error')
-"""
+    def _assert_port_released(port):
+        with socket.socket() as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                sock.bind(("127.0.0.1", port))
+            except OSError as exc:
+                raise AssertionError(f"Temporary backend port {port} was not released after process shutdown.") from exc
 
     @staticmethod
-    def _get_after_ready(url, headers, process):
-        deadline = time.time() + 180
+    def _startup_log_tail(startup_log):
+        startup_log.flush()
+        startup_log.seek(0)
+        return startup_log.read()[-4000:].decode("utf-8", errors="replace")
+
+    @staticmethod
+    def _serve_test_backend(app, port, startup_log_fd):
+        os.dup2(startup_log_fd, 2)
+        uvicorn.run(app, host="127.0.0.1", port=port, log_level="error")
+
+    @classmethod
+    def _wait_for_backend_health(cls, base_url, process, startup_log):
+        deadline = time.monotonic() + RESTARTED_BACKEND_STARTUP_TIMEOUT_SECONDS
         last_error = None
-        while time.time() < deadline:
-            if process.poll() is not None:
-                raise AssertionError("Backend process exited before serving retrieval request.")
+        while time.monotonic() < deadline:
+            if not process.is_alive():
+                raise AssertionError("Restarted backend exited before becoming ready.")
             try:
-                request = urllib.request.Request(url, headers=headers)
-                with urllib.request.urlopen(request, timeout=5) as response:
-                    import json
-                    return json.loads(response.read())
-            except (urllib.error.URLError, TimeoutError) as exc:
+                with urllib.request.urlopen(f"{base_url}/api/health", timeout=5) as response:
+                    payload = json.loads(response.read())
+                    if response.status != 200 or payload.get("status") != "ok":
+                        raise AssertionError("Restarted backend health check returned an invalid response.")
+                    return
+            except urllib.error.HTTPError as exc:
+                # A responding server is distinguishable from a process that
+                # has not bound its port; fail promptly on an unhealthy route.
+                raise AssertionError(f"Restarted backend health endpoint returned HTTP {exc.code}.") from exc
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
                 last_error = exc
                 time.sleep(0.5)
-        raise AssertionError(f"Restarted backend did not serve retrieval in time: {last_error}")
+        log_tail = cls._startup_log_tail(startup_log)
+        raise AssertionError(
+            f"Restarted backend did not become healthy within "
+            f"{RESTARTED_BACKEND_STARTUP_TIMEOUT_SECONDS}s; last probe error: {last_error}. "
+            f"Startup log tail: {log_tail}"
+        )
 
+    @staticmethod
+    def _get_json(url, headers):
+        request = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(request, timeout=20) as response:
+            return json.loads(response.read())
 
 if __name__ == "__main__":
     unittest.main()

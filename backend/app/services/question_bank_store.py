@@ -1,6 +1,8 @@
 """PostgreSQL persistence for uploaded question banks and AI classifications."""
 
 import json
+import hashlib
+from datetime import datetime, timezone
 from uuid import uuid4
 
 
@@ -14,6 +16,15 @@ def _connect(dsn: str):
     from .database import connect_database
 
     return connect_database(dsn)
+
+
+class DuplicateSourceBankError(ValueError):
+    """A source hash already exists in this center or needs cross-center consent."""
+
+    def __init__(self, scope: str, existing_bank_ids: list[str] | None = None):
+        self.scope = scope
+        self.existing_bank_ids = existing_bank_ids or []
+        super().__init__("Duplicate question-bank source was rejected.")
 
 
 class QuestionBankStore:
@@ -77,9 +88,17 @@ class QuestionBankStore:
             "verification_bloom_level": row[18],
             "verification_confidence": payload.get("verification_confidence"),
             "validation_result": payload.get("validation_result", {}),
+            "approval_method": payload.get("approval_method") or (
+                "MANUAL" if payload.get("validation_result", {}).get("decision") == "MANUAL_REVIEW_APPROVED"
+                else "AUTOMATIC" if payload.get("validation_result", {}).get("decision") == "AUTO_APPROVED"
+                else None
+            ),
             "hold_reason": payload.get("hold_reason"),
             "classifier_model": payload.get("classifier_model"),
             "verifier_model": payload.get("verifier_model"),
+            "reviewed_by": payload.get("reviewed_by"),
+            "reviewed_at": payload.get("reviewed_at"),
+            "classified_at": row[26].isoformat() if row[26] else None,
         }
 
     def create_bank(
@@ -91,8 +110,29 @@ class QuestionBankStore:
         source_sha256: str,
         questions: list[dict],
         source_security_metadata: dict | None = None,
+        allow_cross_center_duplicate: bool = False,
     ):
         with _connect(self.dsn) as conn:
+            # Serialize all uploads of the same content hash across workers.
+            # The lock is transaction scoped and the duplicate check plus
+            # inserts commit atomically, so simultaneous retries cannot both
+            # create a bank for the same center.
+            lock_digest = hashlib.sha256(source_sha256.encode("ascii")).digest()[:8]
+            lock_left = int.from_bytes(lock_digest[:4], "big", signed=True)
+            lock_right = int.from_bytes(lock_digest[4:], "big", signed=True)
+            conn.execute("SELECT pg_advisory_xact_lock(%s, %s)", (lock_left, lock_right))
+            matches = conn.execute(
+                """SELECT bank_id, owner_center_id FROM question_banks
+                   WHERE source_sha256=%s ORDER BY created_at, bank_id""",
+                (source_sha256,),
+            ).fetchall()
+            same_center = [str(row[0]) for row in matches if row[1] == owner_center_id]
+            if same_center:
+                raise DuplicateSourceBankError("same_center", same_center)
+            cross_center_exists = any(row[1] != owner_center_id for row in matches)
+            if cross_center_exists and not allow_cross_center_duplicate:
+                raise DuplicateSourceBankError("cross_center")
+
             conn.execute(
                 """
                 INSERT INTO question_banks
@@ -146,16 +186,35 @@ class QuestionBankStore:
                 )
             conn.commit()
 
-    def find_banks_by_source_hash(self, source_sha256: str, owner_center_id: int | None):
-        """Find same-center source records before an upload can create duplicates."""
+    def inspect_source_hash(self, source_sha256: str, owner_center_id: int | None):
+        """Return same-center references and only a boolean for other centers."""
         with _connect(self.dsn) as conn:
             rows = conn.execute(
-                """SELECT bank_id FROM question_banks
-                   WHERE source_sha256=%s AND owner_center_id IS NOT DISTINCT FROM %s
-                   ORDER BY created_at""",
+                """SELECT bank_id, filename, status, created_at
+                   FROM question_banks WHERE source_sha256=%s
+                     AND owner_center_id IS NOT DISTINCT FROM %s
+                   ORDER BY created_at, bank_id""",
                 (source_sha256, owner_center_id),
             ).fetchall()
-        return [row[0] for row in rows]
+            cross_center = conn.execute(
+                """SELECT EXISTS(SELECT 1 FROM question_banks
+                   WHERE source_sha256=%s
+                     AND owner_center_id IS DISTINCT FROM %s)""",
+                (source_sha256, owner_center_id),
+            ).fetchone()
+        return {
+            "same_center_banks": [
+                {"bank_id": str(row[0]), "filename": row[1], "status": row[2],
+                 "created_at": row[3].isoformat() if row[3] else None}
+                for row in rows
+            ],
+            "cross_center_duplicate": bool(cross_center and cross_center[0]),
+        }
+
+    def find_banks_by_source_hash(self, source_sha256: str, owner_center_id: int | None):
+        """Compatibility helper returning same-center bank IDs only."""
+        return [item["bank_id"] for item in
+                self.inspect_source_hash(source_sha256, owner_center_id)["same_center_banks"]]
 
     def refresh_bank_extraction(self, bank_id: str, questions: list[dict]):
         """Replace extracted content in-place, preserving every stored question ID.
@@ -288,6 +347,7 @@ class QuestionBankStore:
                 "evidence": classification.get("evidence") or [],
                 "verification_confidence": verification.get("confidence"),
                 "validation_result": validation,
+                "approval_method": validation.get("approval_method") if result.get("status") == "APPROVED" else None,
                 "hold_reason": result.get("hold_reason"),
                 "classifier_model": result.get("classifier_model"),
                 "verifier_model": result.get("verifier_model"),
@@ -377,7 +437,8 @@ class QuestionBankStore:
             conn.commit()
 
     def approve_manual_review(self, bank_id: str, question_id: str, *, bloom_level: str,
-                              evidence: list[str], note: str, topic: str | None = None):
+                              evidence: list[str], note: str, topic: str | None = None,
+                              reviewer: str | None = None):
         """Persist an explicit faculty review; never auto-approve uncertain rows."""
         from .bloom_classification import BLOOM_LEVELS
 
@@ -438,9 +499,12 @@ class QuestionBankStore:
                 "evidence": normalized_evidence,
                 "verification_confidence": None,
                 "validation_result": {"decision": "MANUAL_REVIEW_APPROVED"},
+                "approval_method": "MANUAL",
                 "hold_reason": None,
                 "classifier_model": "MANUAL_REVIEW",
                 "verifier_model": "FACULTY_REVIEW",
+                "reviewed_by": reviewer,
+                "reviewed_at": datetime.now(timezone.utc).isoformat(),
             })
             ciphertext, metadata = self._encrypt_content(
                 self.question_record_id(bank_id, question_id), content
@@ -537,13 +601,43 @@ class QuestionBankStore:
                        verification_status, verification_bloom_level,
                        verification_confidence, validation_result, hold_reason,
                        classifier_model, verifier_model, content_ciphertext,
-                       content_security_metadata
+                       content_security_metadata, classified_at
                 FROM question_bank_questions
                 WHERE bank_id = %s
                 ORDER BY ordinal
                 """,
                 (bank_id,),
             ).fetchall()
+            attempt_rows = conn.execute(
+                """SELECT question_id, attempt_type, attempt_number, model_name,
+                          validation_errors, error, created_at, result_record_id,
+                          result_ciphertext, result_security_metadata
+                   FROM question_classification_attempts
+                   WHERE bank_id=%s ORDER BY question_id, attempt_id""",
+                (bank_id,),
+            ).fetchall()
+
+        attempts_by_question = {}
+        for attempt in attempt_rows:
+            if attempt[8] is not None or attempt[9] is not None:
+                if attempt[8] is None or attempt[9] is None or self.content_crypto is None:
+                    raise RuntimeError("Classification-attempt encryption metadata is incomplete.")
+                attempt_content = self.content_crypto.decrypt_database_content(
+                    bytes(attempt[8]), f"attempt:{attempt[7]}", attempt[9]
+                )
+            else:
+                attempt_content = {"validation_errors": attempt[4] or [], "error": attempt[5]}
+            attempts_by_question.setdefault(attempt[0], []).append({
+                "type": attempt[1], "number": attempt[2], "model": attempt[3],
+                "created_at": attempt[6].isoformat() if attempt[6] else None,
+                "result": attempt_content.get("result"),
+                "validation_errors": attempt_content.get("validation_errors", []),
+                "error": attempt_content.get("error"),
+            })
+
+        decoded_questions = [self._decode_question_row(question, bank_id) for question in questions]
+        for question in decoded_questions:
+            question["classification_attempts"] = attempts_by_question.get(question["question_id"], [])
 
         return {
             "bank_id": row[0],
@@ -557,7 +651,7 @@ class QuestionBankStore:
             "approved_count": row[8],
             "held_count": row[9],
             "created_at": row[10],
-            "questions": [self._decode_question_row(question, bank_id) for question in questions],
+            "questions": decoded_questions,
         }
 
     def get_bank_metadata(self, bank_id: str, authorizer=None):
@@ -581,6 +675,32 @@ class QuestionBankStore:
             "question_count": row[7], "approved_count": row[8],
             "held_count": row[9], "created_at": row[10],
         }
+
+    def list_banks(self, authorizer=None):
+        """Return question-bank metadata only; never fetch question content here."""
+        from fastapi import HTTPException
+
+        with _connect(self.dsn) as conn:
+            rows = conn.execute(
+                """SELECT bank_id, owner_center_id, filename, status, question_count,
+                          approved_count, held_count, created_at
+                   FROM question_banks ORDER BY created_at DESC, bank_id"""
+            ).fetchall()
+        banks = []
+        for row in rows:
+            if authorizer is not None:
+                try:
+                    authorizer({"bank_id": row[0], "owner_center_id": row[1]})
+                except HTTPException as exc:
+                    if exc.status_code == 403:
+                        continue
+                    raise
+            banks.append({
+                "bank_id": row[0], "owner_center_id": row[1], "filename": row[2],
+                "status": row[3], "question_count": row[4],
+                "approved_count": row[5], "held_count": row[6], "created_at": row[7],
+            })
+        return banks
 
     def set_source_encryption(self, bank_id: str, storage_reference: str, source_sha256: str,
                               source_security_metadata: dict):

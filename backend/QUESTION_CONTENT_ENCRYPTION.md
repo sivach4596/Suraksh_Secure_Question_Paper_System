@@ -22,4 +22,4 @@ APP_ENV=development ./venv/bin/python -m app.migrate_question_bank_content \
 
 The migration verifies each envelope before clearing the legacy plaintext columns, commits each row independently, and can resume after interruption. It does not delete application records. Database WAL, replicas, snapshots, and backups may retain older physical plaintext versions and need separate retention/cryptographic-erasure policy.
 
-Production requires the configured KMS/HSM provider. The explicit integration-test provider is test-only and is not a production key provider.
+Production secure-paper operations are disabled and fail closed. The explicit integration-test crypto provider is test-only and cannot be selected by application configuration.

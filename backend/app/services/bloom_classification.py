@@ -281,8 +281,11 @@ async def _request_with_bounded_retry(config, method, url, *, headers, json_body
         int(getattr(config, "gemini_request_retries", 1)) + 1,
     )
     max_attempts = max(1, min(5, int(configured_attempts)))
-    total_deadline = max(0.01, min(180.0, float(
-        getattr(config, "gemini_total_request_deadline_seconds", 60.0))))
+    total_deadline_setting = (
+        getattr(config, "gemini_readiness_total_deadline_seconds", 20.0)
+        if readiness else getattr(config, "gemini_total_request_deadline_seconds", 60.0)
+    )
+    total_deadline = max(0.01, min(180.0, float(total_deadline_setting)))
     attempts = 0
     started = time.monotonic()
     deadline = started + total_deadline
@@ -443,12 +446,25 @@ class GeminiBloomProvider:
         self.verified_available_models: set[str] = set()
         self.degraded_models: set[str] = set()
         self.circuit_breaker = GeminiCircuitBreaker(self.config)
+        self._last_connectivity_check_at = 0.0
+        self._last_connectivity_result: dict | None = None
 
     def _verified_route_for(self, model: str) -> bool:
         fallback = getattr(self.config, "gemini_fallback_model", None)
         return (model in self.verified_available_models or
                 bool(fallback and fallback in self.verified_available_models
                      and model in self.degraded_models))
+
+    async def ensure_model_ready(self, model: str) -> bool:
+        """Verify this process's route before sending any question content."""
+        if self._verified_route_for(model):
+            return True
+        cache_seconds = max(0.0, float(getattr(self.config, "gemini_readiness_cache_seconds", 15.0)))
+        if (self._last_connectivity_result is not None and
+                time.monotonic() - self._last_connectivity_check_at < cache_seconds):
+            return self._verified_route_for(model)
+        await self.check_connectivity()
+        return self._verified_route_for(model)
 
     async def classify(
         self,
@@ -471,7 +487,7 @@ class GeminiBloomProvider:
             raise GeminiTransientError(
                 f"Gemini circuit is open; retry after {state['retry_after_seconds']} seconds."
             )
-        if not self._verified_route_for(model):
+        if not await self.ensure_model_ready(model):
             raise GeminiTransientError(
                 "Gemini connectivity has not been verified for the configured model; no question content was sent."
             )
@@ -575,10 +591,29 @@ class GeminiBloomProvider:
         models_to_check = list(dict.fromkeys(configured + optional_models + ([fallback] if fallback else [])))
         headers = {"x-goog-api-key": api_key}
 
-        inventory_check = await _request_with_bounded_retry(
+        inventory_task = asyncio.create_task(_request_with_bounded_retry(
             self.config, "GET", self.models_endpoint, headers=headers,
             params={"pageSize": 1000}, readiness=True,
-        )
+        ))
+
+        async def check_model(model):
+            body = {
+                "model": model,
+                "input": "Reply with READY only.",
+                "system_instruction": "Connectivity check. Do not include sensitive data.",
+                "generation_config": {"temperature": 0, "max_output_tokens": 8},
+                "store": False,
+            }
+            return await _request_with_bounded_retry(
+                self.config, "POST", self.endpoint,
+                headers={"Content-Type": "application/json", **headers},
+                json_body=body, readiness=True,
+            )
+
+        # Probe configured routes together. A slow verifier must not block the
+        # classifier (or turn a single readiness check into N serial timeouts).
+        model_checks = await asyncio.gather(*(check_model(model) for model in models_to_check))
+        inventory_check = await inventory_task
         inventory_response = inventory_check["response"]
         listed = {}
         inventory_error = inventory_check.get("transport_error")
@@ -604,19 +639,7 @@ class GeminiBloomProvider:
         }
 
         results = {}
-        for model in models_to_check:
-            body = {
-                "model": model,
-                "input": "Reply with READY only.",
-                "system_instruction": "Connectivity check. Do not include sensitive data.",
-                "generation_config": {"temperature": 0, "max_output_tokens": 8},
-                "store": False,
-            }
-            check = await _request_with_bounded_retry(
-                self.config, "POST", self.endpoint,
-                headers={"Content-Type": "application/json", **headers},
-                json_body=body, readiness=True,
-            )
+        for model, check in zip(models_to_check, model_checks):
             response = check["response"]
             methods = listed.get(model, {}).get("supportedGenerationMethods")
             result = {
@@ -676,6 +699,9 @@ class GeminiBloomProvider:
             else:
                 self.circuit_breaker.release_probe()
 
+        self._last_connectivity_check_at = time.monotonic()
+        self._last_connectivity_result = {"reachable": reachable, "models": results}
+
         return {
             "configured": True,
             "endpoint": self.endpoint,
@@ -684,6 +710,7 @@ class GeminiBloomProvider:
                 "connect_seconds": float(getattr(self.config, "gemini_connect_timeout_seconds", 8.0)),
                 "readiness_read_seconds": float(getattr(self.config, "gemini_readiness_timeout_seconds", 15.0)),
                 "classification_read_seconds": float(getattr(self.config, "gemini_timeout_seconds", 45.0)),
+                "readiness_total_deadline_seconds": float(getattr(self.config, "gemini_readiness_total_deadline_seconds", 20.0)),
                 "max_attempts": max(1, min(5, int(getattr(self.config, "gemini_max_attempts", 3)))),
                 "total_request_deadline_seconds": float(getattr(self.config, "gemini_total_request_deadline_seconds", 60.0)),
             },
@@ -819,24 +846,17 @@ class BloomClassificationService:
             "errors": latest_attempt_errors(),
         }
 
-        # Missing credentials are not a question/PDF validation failure and
-        # repeating verifier calls cannot fix them. Preserve HELD status.
-        if initial_error and "GEMINI_API_KEY is empty" in initial_error:
-            validation.update({"verified": False, "decision": "HELD_CONFIGURATION"})
-            reason = "Configuration error: Gemini classification is not configured. Set GEMINI_API_KEY in the active backend environment."
+        if initial is None:
+            missing_key = bool(initial_error and "GEMINI_API_KEY is empty" in initial_error)
+            reason = ("Configuration error: Gemini classification is not configured. Set GEMINI_API_KEY in the active backend environment."
+                      if missing_key else
+                      f"Automatic classification could not be completed: {(initial_error or '; '.join(latest_attempt_errors()))[:200]}. Explicit review is required.")
+            validation.update({"verified": False,
+                               "decision": "HELD_CONFIGURATION" if missing_key else "HELD_CLASSIFIER_FAILURE"})
             events.append(self._validation_event("HELD", None, reason))
             events.append({"event": "QUESTION_HELD", "hold_reason": reason})
             return self._result("HELD", None, None, attempts, events, validation,
-                                 None, None, reason)
-
-        if initial is not None and self._is_confident(initial):
-            validation.update({"verified": False, "decision": "AWAITING_FACULTY_REVIEW"})
-            hold_reason = "AI classification suggestion is ready; explicit faculty review is required before approval."
-            events.append(self._validation_event("HELD", initial, hold_reason))
-            return self._result(
-                "HELD", initial, None, attempts, events, validation,
-                classifier_model, None, hold_reason,
-            )
+                                classifier_model, None, reason)
 
         verifier, verifier_error, verifier_model = await call("VERIFIER")
         validation["verification"] = {
@@ -882,20 +902,35 @@ class BloomClassificationService:
             })
 
         approved = bool(
-            final_classification
+            initial
             and verifier
-            and self._is_confident(final_classification)
+            and final_classification
+            and self._is_confident(initial)
             and self._is_confident(verifier)
-            and final_classification["bloom_level"] == verifier["bloom_level"]
+            and self._is_confident(final_classification)
+            and initial["bloom_level"] == verifier["bloom_level"]
+            and verifier["bloom_level"] == final_classification["bloom_level"]
         )
         if approved:
-            validation.update({"verified": True, "decision": "AWAITING_FACULTY_REVIEW"})
-            hold_reason = "AI classifier and verifier agree; explicit faculty review is still required before approval."
-            events.append(self._validation_event("HELD", final_classification, hold_reason))
-            events.append({"event": "QUESTION_HELD", "hold_reason": hold_reason})
+            validation.update({
+                "verified": True,
+                "decision": "AUTO_APPROVED",
+                "approval_method": "AUTOMATIC",
+            })
+            events.append(self._validation_event(
+                "APPROVED",
+                final_classification,
+                "Classifier and independent verifier agree and pass confidence thresholds.",
+            ))
+            events.append({
+                "event": "QUESTION_AUTO_APPROVED",
+                "bloom_level": final_classification["bloom_level"],
+                "confidence": final_classification["confidence"],
+                "approval_method": "AUTOMATIC",
+            })
             return self._result(
-                "HELD", final_classification, verifier, attempts, events, validation,
-                classifier_model, verifier_model, hold_reason,
+                "APPROVED", final_classification, verifier, attempts, events, validation,
+                classifier_model, verifier_model, None,
             )
 
         hold_reason = self._hold_reason(

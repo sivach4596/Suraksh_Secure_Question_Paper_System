@@ -881,6 +881,13 @@ button:disabled{opacity:.5}
   width: 88px;
 }
 
+.bloom-distribution-preview {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  margin: 10px 0;
+}
+
 .question-review-row {
   margin-bottom: 14px;
 }
@@ -953,6 +960,15 @@ button:disabled{opacity:.5}
 .manual-review-actions {
   margin-top: 0.75rem;
 }
+.classification-evidence {
+  margin: 0.6rem 0 0.9rem 32px;
+  padding: 0.65rem 0.85rem;
+  border-left: 3px solid #8aa6c9;
+  background: #f7f9fc;
+  color: #344054;
+}
+.classification-evidence ul { margin: 0.4rem 0 0; padding-left: 1.25rem; }
+.saved-bank-list { margin-bottom: 1rem; }
 .extraction-preview {
   margin-top: 1rem;
   padding: 1rem;

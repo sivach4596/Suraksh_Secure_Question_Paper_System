@@ -4,9 +4,10 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from fastapi.testclient import TestClient
+from fastapi import HTTPException
 import jwt
 
 from app import config as config_module
@@ -120,6 +121,62 @@ class AuthenticationAndMonitoringApiTests(unittest.TestCase):
     def tearDown(self):
         self.shared_limiter_patch.stop()
         main.app.dependency_overrides.clear()
+
+    @staticmethod
+    def _master_registration_request(client, *, name="Example Center", code="EXAMPLE", username="example-user", password="not-a-real-password"):
+        return client.post("/api/auth/center-registration-requests", data={
+            "name": name, "code": code, "username": username,
+            "password": password, "center_type": "MASTER_CENTER",
+        }, files=[("files", (f"frame-{index}.jpg", b"test-camera-frame", "image/jpeg")) for index in range(3)])
+
+    def test_master_center_registration_rejects_invalid_details_before_db_or_face_work(self):
+        with patch.object(main, "ensure_center_schema"), \
+             patch.object(main, "connect_database") as connect, \
+             patch.object(main, "_registration_face_embedding", new=AsyncMock()) as face:
+            response = self._master_registration_request(self.client, name="X", code="X")
+        self.assertEqual(response.status_code, 400)
+        connect.assert_not_called()
+        face.assert_not_awaited()
+
+    def test_master_center_registration_rejects_duplicate_code_and_username(self):
+        for flags, expected_message in (( (True, False), "Center code is already registered."),
+                                       ( (False, True), "Username is already registered.")):
+            with self.subTest(flags=flags), \
+                 patch.object(main, "ensure_center_schema"), \
+                 patch.object(main, "connect_database", return_value=_FakeConnection(lambda _sql, _params, result=flags: _Result(result))), \
+                 patch.object(main, "_registration_face_embedding", new=AsyncMock()) as face:
+                response = self._master_registration_request(self.client)
+            self.assertEqual(response.status_code, 409)
+            self.assertEqual(response.json()["detail"], expected_message)
+            face.assert_not_awaited()
+
+    def test_master_center_registration_face_failure_never_inserts_an_account(self):
+        db = _FakeConnection(lambda _sql, _params: _Result((False, False)))
+        face_failure = HTTPException(status_code=400, detail="Face registration liveness check failed.")
+        with patch.object(main, "ensure_center_schema"), \
+             patch.object(main, "connect_database", return_value=db) as connect, \
+             patch.object(main, "_registration_face_embedding", new=AsyncMock(side_effect=face_failure)) as face:
+            response = self._master_registration_request(self.client)
+        self.assertEqual(response.status_code, 400)
+        face.assert_awaited_once()
+        self.assertEqual(connect.call_count, 1)
+
+    def test_master_center_registration_face_timeout_returns_and_does_not_insert(self):
+        import asyncio
+        db = _FakeConnection(lambda _sql, _params: _Result((False, False)))
+
+        async def slow_face(_files):
+            await asyncio.sleep(0.1)
+            return "[]"
+
+        with patch.object(main, "ensure_center_schema"), \
+             patch.object(main, "connect_database", return_value=db) as connect, \
+             patch.object(main, "CENTER_REGISTRATION_FACE_TIMEOUT_SECONDS", 0.001), \
+             patch.object(main, "_registration_face_embedding", new=AsyncMock(side_effect=slow_face)):
+            response = self._master_registration_request(self.client)
+        self.assertEqual(response.status_code, 504)
+        self.assertIn("No center account was created", response.json()["detail"])
+        self.assertEqual(connect.call_count, 1)
 
     def _preauth(self, jti="test-pending", expires_minutes=5):
         token = main.create_access_token(17, "faculty-test", "CENTER_OFFICER", 4,
@@ -249,6 +306,7 @@ class AuthenticationAndMonitoringApiTests(unittest.TestCase):
 
     def test_held_question_requires_explicit_manual_review_before_generation(self):
         actor = {"sub": "1", "username": "controller-review", "role": "CONTROLLER", "center_id": None}
+        main.app.dependency_overrides[main.require_question_reviewer] = lambda: actor
         main.app.dependency_overrides[main.require_master_admin] = lambda: actor
         held = {"question_id": "held-question", "id": "Q001", "text": "Explain the conservation of energy.",
                 "formatted": {}, "source_number": 1, "topic": None, "bloom_level": None,
@@ -274,7 +332,7 @@ class AuthenticationAndMonitoringApiTests(unittest.TestCase):
         approve.assert_called_once()
 
     def test_manual_review_route_rejects_cross_center_bank(self):
-        main.app.dependency_overrides[main.require_master_admin] = lambda: {
+        main.app.dependency_overrides[main.require_question_reviewer] = lambda: {
             "sub": "17", "username": "master-review", "role": "MASTER_CENTER", "center_id": 4,
         }
         with patch.object(main, "ensure_question_bank_schema"), \
@@ -288,6 +346,84 @@ class AuthenticationAndMonitoringApiTests(unittest.TestCase):
             )
         self.assertEqual(response.status_code, 403)
         approve.assert_not_called()
+
+    def test_reclassification_never_auto_approves_a_held_question(self):
+        actor = {"sub": "1", "username": "controller-review", "role": "CONTROLLER", "center_id": None}
+        main.app.dependency_overrides[main.require_question_reviewer] = lambda: actor
+        held = {"question_id": "held-question", "text": "Explain how a triangle is classified.",
+                "classification_status": "HELD", "topic": "Geometry"}
+        refreshed = {"bank_id": "bank-review", "questions": [
+            {**held, "classification_status": "HELD", "bloom_level": "Understand"}]}
+        classification = {"status": "APPROVED", "classification": {"bloom_level": "Understand"},
+                          "validation": {"decision": "AUTO_APPROVED", "verified": True},
+                          "hold_reason": None,
+                          "events": [{"event": "QUESTION_AUTO_APPROVED", "bloom_level": "Understand"}]}
+        with patch.object(main, "ensure_question_bank_schema"), \
+             patch.object(main, "enforce_rate_limit"), \
+             patch.object(main, "load_question_bank", side_effect=[
+                 {"bank_id": "bank-review", "owner_center_id": None, "questions": [held]}, refreshed,
+             ]), \
+             patch.object(main.bloom_classifier, "classify_question", new=AsyncMock(return_value=classification)), \
+             patch.object(main.question_bank_store, "save_classification") as save, \
+             patch.object(main.audit, "record_local"):
+            response = self.client.post(
+                "/api/question-bank/bank-review/questions/held-question/reclassify"
+            )
+        self.assertEqual(response.status_code, 200, response.text)
+        saved = save.call_args.args[2]
+        self.assertEqual(saved["status"], "HELD")
+        self.assertEqual(saved["validation"]["decision"], "RECLASSIFIED_REQUIRES_REVIEW")
+        self.assertFalse(saved["validation"]["verified"])
+        self.assertFalse(any(event.get("event") == "QUESTION_AUTO_APPROVED" for event in saved["events"]))
+
+    def test_center_faculty_can_review_only_question_bank_owned_by_their_center(self):
+        actor = {"sub": "18", "username": "center-faculty", "role": "CENTER_OFFICER", "center_id": 4}
+        main.app.dependency_overrides[main.require_question_reviewer] = lambda: actor
+        held = {"question_id": "q1", "text": "Explain an exact concept from this prompt.",
+                "classification_status": "HELD", "topic": "Unit 1", "owner_center_id": 4}
+        approved = {**held, "classification_status": "APPROVED", "bloom_level": "Understand"}
+        with patch.object(main, "ensure_question_bank_schema"), \
+             patch.object(main, "load_question_bank", side_effect=[
+                 {"bank_id": "own-bank", "owner_center_id": 4, "questions": [held]},
+                 {"bank_id": "own-bank", "owner_center_id": 4, "questions": [approved],
+                  "status": "COMPLETE", "question_count": 1, "approved_count": 1, "held_count": 0},
+             ]), \
+             patch.object(main.question_bank_store, "approve_manual_review", return_value={}) as approve, \
+             patch.object(main.audit, "record_local"):
+            response = self.client.post(
+                "/api/question-bank/own-bank/questions/q1/review-approve",
+                json={"bloom_level": "Understand", "evidence": ["exact concept"],
+                      "note": "The task requires explaining the central concept in context."},
+            )
+        self.assertEqual(response.status_code, 200, response.text)
+        approve.assert_called_once()
+
+    def test_saved_question_bank_list_is_center_scoped_and_metadata_only(self):
+        main.app.dependency_overrides[main.get_current_user] = lambda: {
+            "sub": "18", "username": "center-faculty", "role": "CENTER_OFFICER", "center_id": 4}
+        rows = [
+            {"bank_id": "own", "owner_center_id": 4, "filename": "own.pdf", "status": "COMPLETE",
+             "question_count": 1, "approved_count": 0, "held_count": 1},
+            {"bank_id": "other", "owner_center_id": 5, "filename": "other.pdf", "status": "COMPLETE",
+             "question_count": 1, "approved_count": 1, "held_count": 0},
+        ]
+        def scoped(authorizer):
+            visible = []
+            for row in rows:
+                try:
+                    authorizer(row)
+                    visible.append(row)
+                except Exception:
+                    pass
+            return visible
+        with patch.object(main, "ensure_question_bank_schema"), \
+             patch.object(main.question_bank_store, "list_banks", side_effect=scoped):
+            response = self.client.get("/api/question-bank")
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual([row["bank_id"] for row in response.json()["banks"]], ["own"])
+        self.assertIn("no-store", response.headers["cache-control"])
+        self.assertNotIn("source_path", response.text)
+        self.assertNotIn("source_sha256", response.text)
 
     def test_question_bank_upload_never_persists_plaintext_and_keeps_encrypted_orphan_on_db_failure(self):
         actor = {"sub": "1", "username": "controller-test", "role": "CONTROLLER", "center_id": None}
@@ -306,7 +442,7 @@ class AuthenticationAndMonitoringApiTests(unittest.TestCase):
                      patch.object(main.object_storage, "delete") as delete, \
                      patch.object(main, "ensure_center_schema"), \
                      patch.object(main, "ensure_question_bank_schema"), \
-                     patch.object(main.question_bank_store, "find_banks_by_source_hash", return_value=[]), \
+                     patch.object(main.question_bank_store, "inspect_source_hash", return_value={"same_center_banks": [], "cross_center_duplicate": False}), \
                      patch.object(main.question_bank_store, "create_bank",
                                   side_effect=RuntimeError("fixture persistence failure") if persistence_error else None):
                     response = self.client.post("/api/question-bank/upload",
@@ -324,7 +460,7 @@ class AuthenticationAndMonitoringApiTests(unittest.TestCase):
                 "text": "Explain this question in detail.", "topic": "Algebra"}])), \
              patch.object(main, "ensure_center_schema"), \
              patch.object(main, "ensure_question_bank_schema"), \
-             patch.object(main.question_bank_store, "find_banks_by_source_hash", return_value=["existing-bank"]), \
+             patch.object(main.question_bank_store, "inspect_source_hash", return_value={"same_center_banks": [{"bank_id": "existing-bank", "filename": "known.pdf", "status": "COMPLETE", "created_at": None}], "cross_center_duplicate": False}), \
              patch.object(main.security, "encrypt_source_file", create=True) as encrypt, \
              patch.object(main.topic_classifier, "classify_question") as classify_topic, \
              patch.object(main.object_storage, "put") as put, \
@@ -332,11 +468,108 @@ class AuthenticationAndMonitoringApiTests(unittest.TestCase):
             response = self.client.post("/api/question-bank/upload",
                 files={"file": ("duplicate.pdf", b"identical source bytes", "application/pdf")})
         self.assertEqual(response.status_code, 409)
-        self.assertEqual(response.json()["detail"]["existing_bank_ids"], ["existing-bank"])
+        self.assertEqual(response.json()["detail"]["existing_banks"][0]["bank_id"], "existing-bank")
         encrypt.assert_not_called()
         classify_topic.assert_not_called()
         put.assert_not_called()
         create.assert_not_called()
+
+    def test_cross_center_duplicate_requires_explicit_confirmation_before_extraction(self):
+        main.app.dependency_overrides[main.get_current_user] = lambda: {
+            "sub": "8", "username": "center-master", "role": "MASTER_CENTER", "center_id": 5}
+        with patch.object(main, "ensure_center_schema"), \
+             patch.object(main, "ensure_question_bank_schema"), \
+             patch.object(main.question_bank_store, "inspect_source_hash", return_value={"same_center_banks": [], "cross_center_duplicate": True}), \
+             patch.object(main, "extract_questions_from_bytes") as extract, \
+             patch.object(main.security, "encrypt_source_file", create=True) as encrypt, \
+             patch.object(main.object_storage, "put") as put:
+            response = self.client.post("/api/question-bank/upload",
+                files={"file": ("same.pdf", b"same source", "application/pdf")})
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json()["detail"]["code"], "CROSS_CENTER_DUPLICATE_CONFIRMATION_REQUIRED")
+        self.assertNotIn("bank_id", response.text)
+        extract.assert_not_called()
+        encrypt.assert_not_called()
+        put.assert_not_called()
+
+    def test_cross_center_duplicate_explicit_confirmation_creates_separate_owned_copy(self):
+        main.app.dependency_overrides[main.get_current_user] = lambda: {
+            "sub": "8", "username": "center-master", "role": "MASTER_CENTER", "center_id": 5}
+        question = {"question_id": "center-copy-q", "source_number": 1,
+                    "text": "Explain the isolated center-owned question.", "topic": "Algebra"}
+        classification = {"status": "HELD", "classification": {"bloom_level": "Understand", "confidence": 0.9,
+                         "scores": {}, "explanation": "fixture", "evidence": []}, "verification": {},
+                         "validation": {}, "hold_reason": "review", "events": []}
+        with patch.object(main, "ensure_center_schema"), \
+             patch.object(main, "ensure_question_bank_schema"), \
+             patch.object(main.question_bank_store, "inspect_source_hash", return_value={"same_center_banks": [], "cross_center_duplicate": True}), \
+             patch.object(main, "extract_questions_from_bytes", return_value=("text", [question])), \
+             patch.object(main.topic_classifier, "classify_question", new=AsyncMock(return_value={"topic": "Algebra", "topic_status": "CLASSIFIED", "topic_confidence": 0.9})), \
+             patch.object(main.security, "encrypt_source_file", create=True, return_value=(b"ciphertext", {"key_version": 1})), \
+             patch.object(main.object_storage, "put", return_value="local://encrypted-copy"), \
+             patch.object(main.question_bank_store, "create_bank") as create, \
+             patch.object(main.question_bank_store, "mark_classifying"), \
+             patch.object(main.bloom_classifier, "classify_question", new=AsyncMock(return_value=classification)), \
+             patch.object(main.question_bank_store, "save_classification"), \
+             patch.object(main.question_bank_store, "finish_bank", return_value={"status": "COMPLETE", "approved_count": 0, "held_count": 1}):
+            response = self.client.post("/api/question-bank/upload",
+                data={"confirm_cross_center_duplicate": "true"},
+                files={"file": ("same.pdf", b"same source", "application/pdf")})
+        self.assertEqual(response.status_code, 200, response.text)
+        create.assert_called_once()
+        self.assertEqual(create.call_args.kwargs["owner_center_id"], 5)
+        self.assertTrue(create.call_args.kwargs["allow_cross_center_duplicate"])
+        self.assertEqual(response.json()["held_count"], 1)
+
+    def test_different_source_hash_is_not_blocked(self):
+        main.app.dependency_overrides[main.get_current_user] = lambda: {
+            "sub": "8", "username": "center-master", "role": "MASTER_CENTER", "center_id": 5}
+        question = {"question_id": "different-source-q", "source_number": 1,
+                    "text": "Explain a different source question.", "topic": "Algebra"}
+        classification = {"status": "HELD", "classification": {"bloom_level": "Understand", "confidence": 0.9,
+                         "scores": {}, "explanation": "fixture", "evidence": []}, "verification": {},
+                         "validation": {}, "hold_reason": "review", "events": []}
+        import hashlib
+        with patch.object(main, "ensure_center_schema"), \
+             patch.object(main, "ensure_question_bank_schema"), \
+             patch.object(main.question_bank_store, "inspect_source_hash", return_value={"same_center_banks": [], "cross_center_duplicate": False}), \
+             patch.object(main, "extract_questions_from_bytes", return_value=("text", [question])), \
+             patch.object(main.topic_classifier, "classify_question", new=AsyncMock(return_value={"topic": "Algebra", "topic_status": "CLASSIFIED", "topic_confidence": 0.9})), \
+             patch.object(main.security, "encrypt_source_file", create=True, return_value=(b"ciphertext", {"key_version": 1})), \
+             patch.object(main.object_storage, "put", return_value="local://encrypted-copy"), \
+             patch.object(main.question_bank_store, "create_bank") as create, \
+             patch.object(main.question_bank_store, "mark_classifying"), \
+             patch.object(main.bloom_classifier, "classify_question", new=AsyncMock(return_value=classification)), \
+             patch.object(main.question_bank_store, "save_classification"), \
+             patch.object(main.question_bank_store, "finish_bank", return_value={"status": "COMPLETE", "approved_count": 0, "held_count": 1}):
+            response = self.client.post("/api/question-bank/upload",
+                files={"file": ("different.pdf", b"unique source bytes", "application/pdf")})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(create.call_args.kwargs["source_sha256"], hashlib.sha256(b"unique source bytes").hexdigest())
+        self.assertFalse(create.call_args.kwargs["allow_cross_center_duplicate"])
+
+    def test_concurrent_same_center_duplicate_removes_only_its_unreferenced_encrypted_object(self):
+        main.app.dependency_overrides[main.get_current_user] = lambda: {
+            "sub": "8", "username": "center-master", "role": "MASTER_CENTER", "center_id": 5}
+        from app.services.question_bank_store import DuplicateSourceBankError
+
+        question = {"question_id": "race-loser-q", "source_number": 1,
+                    "text": "Explain the race-loser fixture.", "topic": "Algebra"}
+        with patch.object(main, "uuid4", return_value=SimpleNamespace(hex="race-loser-bank")), \
+             patch.object(main, "ensure_center_schema"), \
+             patch.object(main, "ensure_question_bank_schema"), \
+             patch.object(main.question_bank_store, "inspect_source_hash", return_value={"same_center_banks": [], "cross_center_duplicate": False}), \
+             patch.object(main, "extract_questions_from_bytes", return_value=("text", [question])), \
+             patch.object(main.topic_classifier, "classify_question", new=AsyncMock(return_value={"topic": "Algebra", "topic_status": "CLASSIFIED", "topic_confidence": 0.9})), \
+             patch.object(main.security, "encrypt_source_file", create=True, return_value=(b"ciphertext", {"key_version": 1})), \
+             patch.object(main.object_storage, "put", return_value="local://encrypted-copy"), \
+             patch.object(main.object_storage, "delete") as delete, \
+             patch.object(main.question_bank_store, "create_bank", side_effect=DuplicateSourceBankError("same_center", ["existing-bank"])):
+            response = self.client.post("/api/question-bank/upload",
+                files={"file": ("same.pdf", b"same source", "application/pdf")})
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json()["detail"]["existing_banks"][0]["bank_id"], "existing-bank")
+        delete.assert_called_once_with("question-banks/race-loser-bank.pdf.enc")
 
     def test_question_bank_preview_returns_page_report_before_classification(self):
         main.app.dependency_overrides[main.get_current_user] = lambda: {
@@ -347,7 +580,11 @@ class AuthenticationAndMonitoringApiTests(unittest.TestCase):
                   "ocr_required_pages": [], "pages": []}
         question = {"source_number": 1, "source_reference": {"kind": "page", "location": 1},
                     "text": "Explain this question with enough detail."}
-        with patch.object(main, "extract_questions_with_diagnostics_from_bytes",
+        with patch.object(main, "ensure_center_schema"), \
+             patch.object(main, "ensure_question_bank_schema"), \
+             patch.object(main.question_bank_store, "inspect_source_hash",
+                          return_value={"same_center_banks": [], "cross_center_duplicate": False}), \
+             patch.object(main, "extract_questions_with_diagnostics_from_bytes",
                           return_value=("not returned", [question], report)), \
              patch.object(main.bloom_classifier, "classify_question") as classify, \
              patch.object(main.question_bank_store, "create_bank") as create:
@@ -439,13 +676,33 @@ class AuthenticationAndMonitoringApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 403)
         self.assertNotIn("confidential question content", response.text)
 
+    def test_authorized_question_review_response_contains_saved_evidence_and_is_not_cached(self):
+        question = {"question_id": "q-reviewed", "id": "Q001", "text": "Question fixture text",
+                    "formatted": {}, "topic": "Unit 1", "topic_status": "HEADING",
+                    "bloom_level": "Analyze", "classification_status": "HELD",
+                    "confidence": 0.91, "explanation": "The prompt asks for a comparison.",
+                    "evidence": ["compare the two cases"], "hold_reason": "Awaiting faculty review."}
+        main.app.dependency_overrides[main.get_current_user] = lambda: {
+            "sub": "1", "username": "controller-review", "role": "CONTROLLER", "center_id": None}
+        with patch.object(main, "ensure_question_bank_schema"), \
+             patch.object(main, "load_question_bank", return_value={
+                 "bank_id": "review-bank", "owner_center_id": 4, "status": "PROCESSING",
+                 "approved_count": 0, "held_count": 1, "questions": [question]}):
+            response = self.client.get("/api/question-bank/review-bank/questions")
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertIn("no-store", response.headers["cache-control"])
+        payload = response.json()["questions"][0]
+        self.assertEqual(payload["text"], question["text"])
+        self.assertEqual(payload["evidence"], question["evidence"])
+        self.assertEqual(payload["bloom_level"], "Analyze")
+        self.assertEqual(payload["topic"], "Unit 1")
+        self.assertEqual(payload["explanation"], question["explanation"])
+
     def test_login_rate_limit_is_enforced_at_the_direct_api_boundary(self):
-        previous = main.auth_rate_limiter
-        main.auth_rate_limiter = main.SlidingWindowRateLimiter(limit=0, window_seconds=60)
-        try:
+        with patch.object(main, "ensure_center_schema"), \
+             patch.object(main, "auth_rate_limiter",
+                          main.SlidingWindowRateLimiter(limit=0, window_seconds=60)):
             response = self.client.post("/api/auth/login", json={"username": "faculty-test", "password": "unused"})
-        finally:
-            main.auth_rate_limiter = previous
         self.assertEqual(response.status_code, 429)
 
     def test_new_ip_changes_backend_login_decision_to_additional_face(self):
@@ -559,7 +816,8 @@ class AuthenticationAndMonitoringApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         access = response.json().get("access_token")
         self.assertTrue(access)
-        self.assertEqual(self.client.get("/api/auth/me", headers={"Authorization": f"Bearer {access}"}).status_code, 200)
+        with patch.object(main, "connect_database", return_value=_FakeConnection(face_or_lock)):
+            self.assertEqual(self.client.get("/api/auth/me", headers={"Authorization": f"Bearer {access}"}).status_code, 200)
         self.assertEqual(self.client.post("/api/face/verify", headers={"Authorization": f"Bearer {token}"},
                                           files={"file": ("capture.jpg", b"mock-face-frame", "image/jpeg")}).status_code, 401)
 

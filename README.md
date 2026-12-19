@@ -43,7 +43,7 @@ An ECDSA P-256 key pair signs metadata binding the original PDF's SHA-256 and Ke
 
 ### 4. AES-key protection
 
-The per-paper AES-256 key is wrapped using RSA-4096-OAEP-SHA256 by the development provider. `KmsKeyProvider` defines the adapter boundary, but no KMS/HSM adapter is configured here; production secure-paper operations fail closed until one is supplied.
+The per-paper AES-256 key is wrapped using RSA-4096-OAEP-SHA256 by the local development crypto provider. Production secure-paper operations remain disabled and fail closed.
 
 ### 5. Supabase Storage
 
@@ -230,18 +230,18 @@ The backend creates or extends `exam_centers`, `users`, and `paper_assignments` 
 
 ### Automated Bloom classification (Stage 1)
 
-Question-bank upload persists extracted questions in PostgreSQL and automatically classifies each question into Revised Bloom's Taxonomy using the Gemini Interactions API. Classification output includes an explanation, copied evidence phrases, and confidence scores for all six levels. Low-confidence, invalid, or conflicting results receive a separate verifier call and one bounded automatic reclassification; unresolved questions are held and excluded from generation. Explicit Unit, Module, Topic, or Chapter headings are attached to following questions. Blueprint generation accepts topic filters and minimum Bloom counts, selects only approved distinct questions, reports shortages, and persists the blueprint and question IDs in `generated_papers`.
+After upload confirmation, the system classifies every extracted question using the Gemini Interactions API and saves the result, explanation, evidence, and six confidence scores. Automatic approval requires valid classifier and verifier results that agree and pass the configured confidence and score-margin thresholds; when automatic reclassification is enabled, its result must also agree and pass those thresholds. Invalid, uncertain, unavailable, or conflicting results remain held for optional evidence-backed faculty review. Paper generation calculates a weighted Bloom distribution from approved questions and selected topics, reports shortages, and persists the actual distribution and selected question IDs in `generated_papers`. Faculty can optionally customize the level counts. The default weights (Remember 10, Understand 20, Apply 30, Analyze 20, Evaluate 10, Create 10) are configurable with `BLOOM_DISTRIBUTION_WEIGHTS` as a JSON object.
 
-Apply `backend/migrations/002_question_banks_and_bloom.sql` and then `003_topics_blueprints_generated_papers.sql` after the center hierarchy migration when managing the database manually. These are additive; this change did not apply them. The application also ensures the matching tables when question-bank APIs are first used. Classification confidence thresholds and retry limits are configurable through the backend environment. Unit and marks fields remain unset unless explicit source metadata is available; the classifier does not invent them.
+Apply `backend/migrations/002_question_banks_and_bloom.sql` and then `003_topics_blueprints_generated_papers.sql` after the center hierarchy migration when managing the database manually. These are additive; this change did not apply them. Approval provenance is stored in the encrypted classification validation payload, so no schema migration is needed. The application also ensures the matching tables when question-bank APIs are first used. Classification thresholds, retry limits, and distribution weights are configurable through the backend environment. Unit and marks fields remain unset unless explicit source metadata is available; the classifier does not invent them.
 
 
 ## Important Security Note
 
-Development uses encrypted private-key files under the configured storage directory. Existing unprotected legacy PEM private keys cause the new development provider to fail closed and require an explicit secure migration. Production KMS/HSM integration is not configured or active.
+Development uses encrypted private-key files under the configured storage directory. Keep the local development crypto secret unchanged so existing encrypted papers and question-bank records remain decryptable. Production secure-paper operations are disabled and fail closed.
 
 Released center-officer viewing now requires a short-lived backend face-monitoring lease. The frontend checks a registered-face match at startup and sends periodic camera frames; a mismatch or camera failure closes the viewer. A delivered plaintext PDF cannot be revoked from a technically capable client, so this is a deterrent and session gate, not DRM. Risk scoring uses recent failures and observed IP changes; no location is inferred. Fabric remains excluded and no blockchain connection is made.
 
-For a production examination system, use a KMS/HSM, authenticated institute/exam-center identities, access control, key rotation, TLS, and a real Hyperledger Fabric gateway/chaincode deployment.
+For a production examination system, use authenticated institute/exam-center identities, access control, TLS, and a real Hyperledger Fabric gateway/chaincode deployment.
 
 
 ## Input Limitations

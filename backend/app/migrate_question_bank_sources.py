@@ -12,7 +12,7 @@ from pathlib import Path
 from .config import settings
 from .services.database import connect_database, validate_database_target
 from .services.question_bank_store import QuestionBankStore
-from .services.security import SecurityManager, create_key_provider
+from .services.security import SecurityManager, create_envelope_crypto_provider
 from .services.storage import SecureObjectStorage
 
 
@@ -106,7 +106,7 @@ def run(apply=False):
     target, items = candidates(Path(settings.storage_dir))
     if not apply:
         return items
-    provider = create_key_provider(settings.app_env, settings.security_key_provider,
+    provider = create_envelope_crypto_provider(settings.app_env,
         settings.development_key_secret.encode() if settings.development_key_secret else None,
         str(Path(settings.storage_dir) / "keys"))
     crypto = SecurityManager(str(Path(settings.storage_dir) / "keys"), provider)

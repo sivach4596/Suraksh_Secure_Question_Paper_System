@@ -2,6 +2,11 @@ import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import axios from "axios";
 import "./style.css";
+import {
+  CENTER_REGISTRATION_TIMEOUT_MS,
+  centerRegistrationError,
+  runSubmissionOnce,
+} from "./registration_submission.js";
 
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8000")
   .replace(/\/+$/, "");
@@ -14,6 +19,20 @@ function registrationRequestError(error, fallback) {
     return `Cannot reach the backend at ${API_BASE_URL}. Start it from the backend folder with: python3 -m uvicorn app.main:app --reload`;
   }
   return error.response.data?.detail || fallback;
+}
+
+async function captureFaceJpeg(video, maxEdge = 640, quality = 0.82) {
+  if (!video?.videoWidth || !video?.videoHeight) {
+    throw new Error("Camera is still loading. Please wait.");
+  }
+  const scale = Math.min(1, maxEdge / Math.max(video.videoWidth, video.videoHeight));
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
+  canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
+  canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
+  const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", quality));
+  if (!blob) throw new Error("Could not capture camera frame.");
+  return blob;
 }
 
 // ============================================================
@@ -50,7 +69,10 @@ function FaceRegistrationCapture({ frames, onCapture }) {
       return;
     }
     try {
-      streamRef.current = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+      streamRef.current = await navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 15, max: 24 } },
+        audio: false,
+      });
       setCameraOpen(true);
     } catch {
       setCameraError("Allow camera access to register your face.");
@@ -65,17 +87,9 @@ function FaceRegistrationCapture({ frames, onCapture }) {
     setCapturing(true);
     setCameraError("");
     try {
-      const video = videoRef.current;
-      const canvas = document.createElement("canvas");
-      canvas.width = video.videoWidth;
-      canvas.height = video.videoHeight;
-      const context = canvas.getContext("2d");
       const capturedFrames = [];
       for (let index = 0; index < 3; index += 1) {
-        context.drawImage(video, 0, 0, canvas.width, canvas.height);
-        const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.9));
-        if (!blob) throw new Error("Could not capture a camera frame.");
-        capturedFrames.push(blob);
+        capturedFrames.push(await captureFaceJpeg(videoRef.current));
         if (index < 2) await new Promise((resolve) => setTimeout(resolve, 500));
       }
       onCapture(capturedFrames);
@@ -130,6 +144,8 @@ function Login({ onLogin }) {
   
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+  const registrationSubmittingRef = useRef(false);
+  const [verificationStage, setVerificationStage] = useState("");
 
   const [faceStep, setFaceStep] = useState(false);
   const [userData, setUserData] = useState(null);
@@ -142,7 +158,7 @@ function Login({ onLogin }) {
   async function startCamera() {
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
-        video: true,
+        video: { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 15, max: 24 } },
         audio: false,
       });
 
@@ -218,133 +234,65 @@ function Login({ onLogin }) {
   }
 
   async function verifyFace() {
-    
-  if (!videoRef.current) {
-    setError("Camera is not ready.");
-    return;
+    if (!videoRef.current?.videoWidth) {
+      setError("Camera is not ready. Wait until the live camera image appears, then try again.");
+      return;
+    }
+
+    setLoading(true);
+    setError("");
+    try {
+      setVerificationStage("Capturing three camera frames…");
+      const frames = [];
+      for (let index = 0; index < 3; index += 1) {
+        frames.push(await captureFaceJpeg(videoRef.current));
+        if (index < 2) await new Promise((resolve) => setTimeout(resolve, 500));
+      }
+
+      const livenessForm = new FormData();
+      frames.forEach((frame, index) => livenessForm.append("files", frame, `frame_${index + 1}.jpg`));
+      setVerificationStage("Checking camera liveness…");
+      await axios.post(`${API}/face/liveness`, livenessForm, { timeout: 45000 });
+
+      const verifyForm = new FormData();
+      verifyForm.append("file", frames[2], "face-verification.jpg");
+      setVerificationStage("Matching your face to the enrolled profile…");
+      const response = await axios.post(`${API}/face/verify`, verifyForm, { timeout: 45000 });
+
+      if (response.data.verified) {
+        loginTokenRef.current = response.data.access_token;
+        axios.defaults.headers.common.Authorization = `Bearer ${response.data.access_token}`;
+        stopCamera();
+        setFaceStep(false);
+        completeLogin();
+      } else {
+        setError(response.data.additional_match_required
+          ? "Additional face verification required. Capture a new frame and verify again."
+          : "Face verification failed.");
+      }
+    } catch (e) {
+      const detail = e.response?.data?.detail;
+      if (e.code === "ECONNABORTED" || e.code === "ETIMEDOUT") {
+        setError("Face verification timed out. Check that the camera is live and the backend is responsive, then try again.");
+      } else if (typeof detail === "string") {
+        if (e.response?.status === 400 && detail === "Face is not enrolled") {
+          setNeedsFaceEnrollment(true);
+          setError("This account has no enrolled face yet. Enroll from this camera to finish signing in.");
+        } else {
+          setError(detail);
+        }
+      } else if (detail?.reason) {
+        setError(detail.reason);
+      } else if (detail?.message) {
+        setError(detail.message);
+      } else {
+        setError("Face verification could not reach the backend. Check the connection and try again.");
+      }
+    } finally {
+      setLoading(false);
+      setVerificationStage("");
+    }
   }
-
-  setLoading(true);
-  setError("");
-
-  try {
-    const video = videoRef.current;
-
-    if (!video.videoWidth || !video.videoHeight) {
-      throw new Error("Camera is still loading. Please wait.");
-    }
-
-    const canvas = document.createElement("canvas");
-    canvas.width = video.videoWidth;
-    canvas.height = video.videoHeight;
-
-    const context = canvas.getContext("2d");
-
-    // Capture 3 frames
-    const frames = [];
-
-    for (let i = 0; i < 3; i++) {
-      context.drawImage(
-        video,
-        0,
-        0,
-        canvas.width,
-        canvas.height
-      );
-
-      const blob = await new Promise((resolve) => {
-        canvas.toBlob(resolve, "image/jpeg", 0.9);
-      });
-
-      if (!blob) {
-        throw new Error("Could not capture camera frame.");
-      }
-
-      frames.push(blob);
-
-      // Wait between frames
-      if (i < 2) {
-        await new Promise((resolve) =>
-          setTimeout(resolve, 500)
-        );
-      }
-    }
-
-    // =====================================================
-    // STEP 1: LIVENESS CHECK
-    // =====================================================
-
-    const livenessForm = new FormData();
-
-    frames.forEach((frame, index) => {
-      livenessForm.append(
-        "files",
-        frame,
-        `frame_${index + 1}.jpg`
-      );
-    });
-
-    await axios.post(
-      `${API}/face/liveness`,
-      livenessForm
-    );
-
-    // =====================================================
-    // STEP 2: FACE VERIFICATION
-    // =====================================================
-
-    const verifyForm = new FormData();
-
-    verifyForm.append(
-      "file",
-      frames[2],
-      "face-verification.jpg"
-    );
-
-    const response = await axios.post(
-      `${API}/face/verify`,
-      verifyForm
-    );
-
-    if (response.data.verified) {
-      loginTokenRef.current = response.data.access_token;
-      axios.defaults.headers.common.Authorization = `Bearer ${response.data.access_token}`;
-      stopCamera();
-      setFaceStep(false);
-      completeLogin();
-    } else {
-      setError(response.data.additional_match_required
-        ? "Additional face verification required. Capture a new frame and verify again."
-        : "Face verification failed.");
-    }
-
-  } catch (e) {
-    console.error("Face verification error:", e);
-
-    let message = "Face verification failed.";
-
-    const detail = e.response?.data?.detail;
-
-    if (typeof detail === "string") {
-      if (e.response?.status === 400 && detail === "Face is not enrolled") {
-        setNeedsFaceEnrollment(true);
-        setError("This account has no enrolled face yet. Enroll from this camera to finish signing in.");
-        return;
-      }
-      message = detail;
-    } else if (detail?.reason) {
-      message = detail.reason;
-    } else if (detail?.message) {
-      message = detail.message;
-    } else if (e.message) {
-      message = e.message;
-    }
-
-    setError(message);
-  } finally {
-    setLoading(false);
-  }
-}
 
   async function enrollFaceAndContinue() {
   if (!videoRef.current?.videoWidth) {
@@ -355,18 +303,10 @@ function Login({ onLogin }) {
   setLoading(true);
   setError("");
   try {
-    const video = videoRef.current;
-    const canvas = document.createElement("canvas");
-    canvas.width = video.videoWidth;
-    canvas.height = video.videoHeight;
-    const context = canvas.getContext("2d");
     const frames = [];
 
     for (let index = 0; index < 3; index += 1) {
-      context.drawImage(video, 0, 0, canvas.width, canvas.height);
-      const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.9));
-      if (!blob) throw new Error("Could not capture camera frame.");
-      frames.push(blob);
+      frames.push(await captureFaceJpeg(videoRef.current));
       if (index < 2) await new Promise((resolve) => setTimeout(resolve, 500));
     }
 
@@ -408,39 +348,45 @@ function Login({ onLogin }) {
 
   async function submitCenterRegistration(event) {
     event.preventDefault();
+    if (registrationSubmittingRef.current) return;
     if (registrationFaceFrames.length < 3) {
       setError("Capture your face before submitting the registration.");
       return;
     }
-    setLoading(true);
-    setError("");
-    setRegistrationResult("");
-    try {
-      const formData = new FormData();
-      formData.append("name", registrationCenterName);
-      formData.append("code", registrationCenterCode);
-      formData.append("username", registrationUsername);
-      formData.append("password", registrationPassword);
-      formData.append("center_type", registrationType);
-      if (registrationType === "SUB_CENTER" && registrationParentId) {
-        formData.append("parent_center_id", registrationParentId);
+    await runSubmissionOnce(registrationSubmittingRef, setLoading, async () => {
+      setError("");
+      setRegistrationResult("");
+      try {
+        const formData = new FormData();
+        formData.append("name", registrationCenterName);
+        formData.append("code", registrationCenterCode);
+        formData.append("username", registrationUsername);
+        formData.append("password", registrationPassword);
+        formData.append("center_type", registrationType);
+        if (registrationType === "SUB_CENTER" && registrationParentId) {
+          formData.append("parent_center_id", registrationParentId);
+        }
+        registrationFaceFrames.forEach((frame, index) => {
+          formData.append("files", frame, `registration-face-${index + 1}.jpg`);
+        });
+        const response = await axios.post(
+          `${API}/auth/center-registration-requests`,
+          formData,
+          { timeout: CENTER_REGISTRATION_TIMEOUT_MS },
+        );
+        setRegistrationResult(response.data.message);
+        setUsername(registrationUsername.trim());
+        setRegistrationCenterName("");
+        setRegistrationCenterCode("");
+        setRegistrationUsername("");
+        setRegistrationPassword("");
+        setRegistrationParentId("");
+        setRegistrationFaceFrames([]);
+        setRegistrationMode(false);
+      } catch (requestError) {
+        setError(centerRegistrationError(requestError, API_BASE_URL));
       }
-      registrationFaceFrames.forEach((frame, index) => {
-        formData.append("files", frame, `registration-face-${index + 1}.jpg`);
-      });
-      const response = await axios.post(`${API}/auth/center-registration-requests`, formData);
-      setRegistrationResult(response.data.message);
-      setRegistrationCenterName("");
-      setRegistrationCenterCode("");
-      setRegistrationUsername("");
-      setRegistrationPassword("");
-      setRegistrationParentId("");
-      setRegistrationFaceFrames([]);
-    } catch (requestError) {
-      setError(registrationRequestError(requestError, "Center registration request failed."));
-    } finally {
-      setLoading(false);
-    }
+    });
   }
 
   useEffect(() => {
@@ -524,8 +470,9 @@ function Login({ onLogin }) {
             onClick={verifyFace}
             disabled={loading}
           >
-            {loading ? "Verifying..." : "Verify Face"}
+            {loading ? "Verifying…" : "Verify Face"}
           </button>
+          {loading && <p className="hint" role="status" aria-live="polite">{verificationStage || "Verifying…"}</p>}
 
           {needsFaceEnrollment && (
             <button
@@ -645,7 +592,7 @@ function Login({ onLogin }) {
           <button
             type="submit"
             className="login-button"
-            disabled={loading || (registrationMode && registrationType === "SUB_CENTER" && registrationParentsLoaded && registrationParents.length === 0)}
+            disabled={loading || registrationSubmittingRef.current || (registrationMode && registrationType === "SUB_CENTER" && registrationParentsLoaded && registrationParents.length === 0)}
           >
             {loading
               ? registrationMode ? "Submitting..." : "Signing in..."
@@ -669,7 +616,7 @@ function Login({ onLogin }) {
           </div>
         )}
         {registrationMode && (
-          <button type="button" className="register-back-button" onClick={() => { setRegistrationMode(false); setError(""); setRegistrationResult(""); }}>
+          <button type="button" className="register-back-button" disabled={loading} onClick={() => { setRegistrationMode(false); setError(""); setRegistrationResult(""); }}>
             Back to regular sign in
           </button>
         )}
@@ -989,17 +936,14 @@ function CenterOfficerDashboard({ user, onLogout, paperId }) {
     if (tracks.length === 0 || tracks.some((track) => track.readyState !== "live") || !video?.videoWidth || !video?.videoHeight) {
       throw new Error("Camera unavailable during paper viewing.");
     }
-    const canvas = document.createElement("canvas");
-    canvas.width = video.videoWidth;
-    canvas.height = video.videoHeight;
-    canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
-    const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.85));
-    if (!blob) throw new Error("Camera frame capture failed.");
-    return blob;
+    return captureFaceJpeg(video, 640, 0.82);
   }
 
   async function beginPaperMonitoring(paper) {
-    const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 15, max: 24 } },
+      audio: false,
+    });
     monitorStreamRef.current = stream;
     stream.getVideoTracks().forEach((track) => {
       track.addEventListener("ended", () => {
@@ -1271,6 +1215,8 @@ function CenterOfficerDashboard({ user, onLogout, paperId }) {
         </div>
       )}
 
+      <SavedQuestionBankReview />
+
 
       {/* LOADING */}
       {loading ? (
@@ -1448,6 +1394,183 @@ function CenterOfficerDashboard({ user, onLogout, paperId }) {
       )}
 
     </div>
+  );
+}
+
+function SavedQuestionBankReview() {
+  const [banks, setBanks] = useState([]);
+  const [bank, setBank] = useState(null);
+  const [questions, setQuestions] = useState([]);
+  const [reviewDrafts, setReviewDrafts] = useState({});
+  const [message, setMessage] = useState("");
+  const [busy, setBusy] = useState(false);
+  const reviewer = (() => {
+    try { return JSON.parse(localStorage.getItem("suraksh_user") || "null"); }
+    catch { return null; }
+  })();
+  const canReview = ["CONTROLLER", "MASTER_CENTER", "CENTER_OFFICER"].includes(reviewer?.role);
+
+  async function refreshBanks() {
+    try {
+      const response = await axios.get(`${API}/question-bank`, { headers: { "Cache-Control": "no-store" } });
+      setBanks(response.data.banks || []);
+    } catch (error) {
+      setMessage(error.response?.data?.detail || "Could not load saved question banks.");
+    }
+  }
+
+  useEffect(() => { refreshBanks(); }, []);
+
+  async function openBank(bankId) {
+    setBusy(true);
+    setMessage("");
+    try {
+      const response = await axios.get(`${API}/question-bank/${bankId}/questions`, { headers: { "Cache-Control": "no-store" } });
+      setBank(banks.find((item) => item.bank_id === bankId) || { bank_id: bankId });
+      setQuestions(response.data.questions || []);
+      setReviewDrafts({});
+    } catch (error) {
+      setMessage(error.response?.data?.detail || "Could not open this question bank.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function setReviewDraft(questionId, field, value) {
+    setReviewDrafts((previous) => ({
+      ...previous,
+      [questionId]: { ...(previous[questionId] || {}), [field]: value },
+    }));
+  }
+
+  async function approveQuestion(question) {
+    const draft = reviewDrafts[question.question_id] || {};
+    const evidence = (draft.evidence || "").split("\n").map((item) => item.trim()).filter(Boolean);
+    setBusy(true);
+    setMessage("");
+    try {
+      const token = localStorage.getItem("suraksh_token");
+      const response = await axios.post(
+        `${API}/question-bank/${bank.bank_id}/questions/${question.question_id}/review-approve`,
+        { bloom_level: draft.bloom_level || question.bloom_level || "Remember", evidence,
+          note: draft.note || "", topic: draft.topic?.trim() || null },
+        { headers: { Authorization: `Bearer ${token}`, "Cache-Control": "no-store" }, timeout: 30000 },
+      );
+      setQuestions((previous) => previous.map((item) =>
+        item.question_id === question.question_id ? response.data.question : item));
+      setBank((previous) => ({ ...previous, ...response.data.bank }));
+      setBanks((previous) => previous.map((item) => item.bank_id === bank.bank_id
+        ? { ...item, ...response.data.bank } : item));
+      setMessage(`Question approved as ${response.data.question.bloom_level}. Reviewer and time are recorded.`);
+      setReviewDrafts((previous) => { const next = { ...previous }; delete next[question.question_id]; return next; });
+    } catch (error) {
+      const detail = error.response?.data?.detail;
+      setMessage(typeof detail === "string" ? detail : (detail?.message || "Could not save the faculty review."));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function retryClassification(question) {
+    setBusy(true);
+    setMessage("");
+    try {
+      const token = localStorage.getItem("suraksh_token");
+      const response = await axios.post(
+        `${API}/question-bank/${bank.bank_id}/questions/${question.question_id}/reclassify`,
+        {}, { headers: { Authorization: `Bearer ${token}`, "Cache-Control": "no-store" }, timeout: 90000 },
+      );
+      setQuestions((previous) => previous.map((item) =>
+        item.question_id === question.question_id ? response.data.question : item));
+      setMessage("AI reclassification finished. This question remains on HOLD until an authorized reviewer approves it.");
+    } catch (error) {
+      const detail = error.response?.data?.detail;
+      setMessage(typeof detail === "string" ? detail : (detail?.message || "Could not retry AI classification."));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const evidenceText = (entry) => typeof entry === "string" ? entry : (entry?.text || entry?.quote || JSON.stringify(entry));
+
+  return (
+    <section className="card">
+      <h2>Saved question bank review</h2>
+      <p className="hint">Question text and evidence are decrypted only for this authorized review request. HOLD questions remain ineligible until classification is verified or an authorized reviewer explicitly approves them with evidence and rationale.</p>
+      {message && <p role="status" className="hint">{message}</p>}
+      {banks.length === 0 ? <p className="hint">No saved question banks are available for this account.</p> : (
+        <div className="saved-bank-list">
+          {banks.map((item) => (
+            <div className="question-review-row" key={item.bank_id}>
+              <strong>{item.filename}</strong>
+              <small className="question-metadata">{item.question_count} questions · {item.approved_count} approved · {item.held_count} HOLD · {item.status}</small>
+              <button type="button" className="secondary-button" disabled={busy} onClick={() => openBank(item.bank_id)}>Review saved questions</button>
+            </div>
+          ))}
+        </div>
+      )}
+      {bank && <div className="list" aria-label={`Questions in ${bank.filename || "selected bank"}`}>
+        {questions.map((question, index) => (
+          <article className="question-review-row" key={question.question_id}>
+            <FormattedQuestion number={index + 1} question={{ text: question.text, formatted: question.formatted }} />
+            <small className="question-metadata">Topic: {question.topic || "Unresolved"} ({question.topic_status || "UNKNOWN"}) · {question.classification_status === "APPROVED" ? "Approved Bloom" : "Bloom suggestion"}: {question.bloom_level || "Unresolved"} · Status: {question.classification_status}</small>
+            {question.hold_reason && <p className="hint">HOLD reason: {question.hold_reason}</p>}
+            {question.explanation && <p><strong>Classifier rationale:</strong> {question.explanation}</p>}
+            {question.confidence != null && <p className="hint">Bloom suggestion confidence: {Number(question.confidence).toFixed(2)} · verification: {question.verification_status || "not available"}</p>}
+            {question.reviewed_by && <p className="hint">Reviewed by {question.reviewed_by}{question.reviewed_at ? ` · ${new Date(question.reviewed_at).toLocaleString()}` : ""}</p>}
+            {question.classified_at && <p className="hint">Classification updated {new Date(question.classified_at).toLocaleString()}</p>}
+            {Array.isArray(question.classification_attempts) && question.classification_attempts.length > 0 && (
+              <details className="classification-history">
+                <summary>Classification history ({question.classification_attempts.length} attempts)</summary>
+                <ol>{question.classification_attempts.map((attempt, attemptIndex) => (
+                  <li key={`${attempt.type}-${attempt.number}-${attemptIndex}`}>
+                    {attempt.type} · {attempt.model || "model unavailable"}{attempt.created_at ? ` · ${new Date(attempt.created_at).toLocaleString()}` : ""}
+                    {attempt.result?.bloom_level && <p>Suggested level: {attempt.result.bloom_level} · confidence {Number(attempt.result.confidence || 0).toFixed(2)}</p>}
+                    {attempt.result?.explanation && <p>{attempt.result.explanation}</p>}
+                    {attempt.error && <p className="hint">Attempt error: {attempt.error}</p>}
+                    {attempt.validation_errors?.length > 0 && <p className="hint">Validation: {attempt.validation_errors.join("; ")}</p>}
+                  </li>
+                ))}</ol>
+              </details>
+            )}
+            {Array.isArray(question.evidence) && question.evidence.length > 0 && (
+              <div className="classification-evidence"><strong>Saved classification evidence</strong><ul>{question.evidence.map((entry, evidenceIndex) => <li key={evidenceIndex}>{evidenceText(entry)}</li>)}</ul></div>
+            )}
+            {question.classification_status === "HELD" && (
+              <div className="manual-question-review">
+                <strong>Automatic classification pending</strong>
+                <p className="hint">This question is not eligible for paper generation until AI classification is verified.</p>
+                {canReview && <button type="button" className="secondary-button" disabled={busy}
+                  onClick={() => retryClassification(question)}>Retry AI classification</button>}
+                {canReview && <fieldset className="review-approval-fields">
+                  <legend>Explicit faculty review</legend>
+                  <label>Revised Bloom level
+                    <select value={reviewDrafts[question.question_id]?.bloom_level ?? question.bloom_level ?? "Remember"}
+                      onChange={(event) => setReviewDraft(question.question_id, "bloom_level", event.target.value)}>
+                      {["Remember", "Understand", "Apply", "Analyze", "Evaluate", "Create"].map((level) => <option key={level}>{level}</option>)}
+                    </select>
+                  </label>
+                  <label>Evidence phrases from the question (one per line)
+                    <textarea value={reviewDrafts[question.question_id]?.evidence || ""}
+                      onChange={(event) => setReviewDraft(question.question_id, "evidence", event.target.value)} rows={2} />
+                  </label>
+                  <label>Review rationale (at least 20 characters)
+                    <textarea value={reviewDrafts[question.question_id]?.note || ""}
+                      onChange={(event) => setReviewDraft(question.question_id, "note", event.target.value)} rows={3} />
+                  </label>
+                  <label>Topic (optional)
+                    <input value={reviewDrafts[question.question_id]?.topic || ""}
+                      onChange={(event) => setReviewDraft(question.question_id, "topic", event.target.value)} />
+                  </label>
+                  <button type="button" className="secondary-button" disabled={busy}
+                    onClick={() => approveQuestion(question)}>{busy ? "Saving review…" : "Approve with my review"}</button>
+                </fieldset>}
+              </div>
+            )}
+          </article>
+        ))}
+      </div>}
+    </section>
   );
 }
 
@@ -1704,14 +1827,16 @@ function App() {
   const [bank, setBank] = useState(null);
   const [pendingUploadFile, setPendingUploadFile] = useState(null);
   const [extractionPreview, setExtractionPreview] = useState(null);
+  const [crossCenterDuplicateWarning, setCrossCenterDuplicateWarning] = useState(false);
   const [questions, setQuestions] = useState([]);
   const [count, setCount] = useState(5);
   const [selectedTopics, setSelectedTopics] = useState([]);
   const [bloomDistribution, setBloomDistribution] = useState({});
+  const [automaticBloomDistribution, setAutomaticBloomDistribution] = useState(null);
+  const [customizeBloomDistribution, setCustomizeBloomDistribution] = useState(false);
   const [name, setName] =
     useState("Question Paper");
   const [showQuestionBank, setShowQuestionBank] = useState(false);
-  const [manualReviewInputs, setManualReviewInputs] = useState({});
   const [paper, setPaper] = useState(null);
   const [recentPapers, setRecentPapers] = useState([]);
   const [paperListRevision, setPaperListRevision] = useState(0);
@@ -1730,6 +1855,24 @@ function App() {
       .catch(() => setRecentPapers([]));
   }, [user, paperListRevision]);
 
+  useEffect(() => {
+    if (!bank?.bank_id || !Number.isInteger(Number(count)) || Number(count) < 1) {
+      setAutomaticBloomDistribution(null);
+      return;
+    }
+    let active = true;
+    axios.post(`${API}/exam/bloom-distribution`, {
+      bank_id: bank.bank_id,
+      number_of_questions: Number(count),
+      topics: selectedTopics,
+    }).then((response) => {
+      if (active) setAutomaticBloomDistribution(response.data.bloom_distribution);
+    }).catch((error) => {
+      if (active) setAutomaticBloomDistribution({ error: error.response?.data?.detail || "Could not calculate Bloom distribution." });
+    });
+    return () => { active = false; };
+  }, [bank?.bank_id, count, selectedTopics]);
+
   // ----------------------------------------------------------
   // UPLOAD QUESTION BANK
   // ----------------------------------------------------------
@@ -1741,25 +1884,72 @@ function App() {
     setStatus("Inspecting pages and extracting question candidates for review...");
     setPendingUploadFile(file);
     setExtractionPreview(null);
+    setCrossCenterDuplicateWarning(false);
     try {
       const fd = new FormData();
       fd.append("file", file);
       const r = await axios.post(`${API}/question-bank/preview`, fd);
+      if (r.data.requires_confirmation && r.data.duplicate_source_warning) {
+        setCrossCenterDuplicateWarning(true);
+        setStatus(r.data.message);
+        return;
+      }
       setExtractionPreview(r.data);
       const report = r.data.report;
       setStatus(`${report.accepted_questions} question candidates extracted from ${report.pages_processed} pages. Review the report before classification.`);
     } catch (e) {
+      const detail = e.response?.data?.detail;
       setPendingUploadFile(null);
-      setStatus(e.response?.data?.detail || "Could not inspect this file.");
+      if (detail?.code === "DUPLICATE_SAME_CENTER") {
+        const references = (detail.existing_banks || []).map((bank) =>
+          `${bank.filename || "existing bank"} (ID ${bank.bank_id})`).join(", ");
+        setStatus(`${detail.message}${references ? ` Existing bank: ${references}.` : ""}`);
+      } else {
+        setStatus(typeof detail === "string" ? detail : detail?.message || "Could not inspect this file.");
+      }
     } finally {
       setLoading(false);
       e.target.value = "";
     }
   }
 
-  async function confirmUpload() {
+  async function continueCrossCenterDuplicatePreview() {
     const file = pendingUploadFile;
     if (!file) return;
+    setLoading(true);
+    setStatus("Checking the confirmed center-owned copy and preparing its extraction preview...");
+    try {
+      const fd = new FormData();
+      fd.append("file", file);
+      fd.append("confirm_cross_center_duplicate", "true");
+      const response = await axios.post(`${API}/question-bank/preview`, fd);
+      if (response.data.requires_confirmation) {
+        setStatus(response.data.message || "Cross-center duplicate confirmation is still required.");
+        return;
+      }
+      setExtractionPreview(response.data);
+      setCrossCenterDuplicateWarning(false);
+      const report = response.data.report;
+      setStatus(`${report.accepted_questions} question candidates extracted from ${report.pages_processed} pages. Review the report before classification.`);
+    } catch (error) {
+      const detail = error.response?.data?.detail;
+      if (detail?.code === "DUPLICATE_SAME_CENTER") {
+        setPendingUploadFile(null);
+        const references = (detail.existing_banks || []).map((bank) =>
+          `${bank.filename || "existing bank"} (ID ${bank.bank_id})`).join(", ");
+        setStatus(`${detail.message}${references ? ` Existing bank: ${references}.` : ""}`);
+      } else {
+        setStatus(typeof detail === "string" ? detail : detail?.message || "Could not inspect this file.");
+      }
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function confirmUpload({ confirmCrossCenterDuplicate = false } = {}) {
+    const file = pendingUploadFile;
+    if (!file) return;
+    const allowCenterCopy = confirmCrossCenterDuplicate || Boolean(extractionPreview?.report?.cross_center_duplicate);
     setLoading(true);
     setStatus("Securing the source and starting question classification...");
     setPaper(null);
@@ -1772,6 +1962,7 @@ function App() {
         new FormData();
 
       fd.append("file", file);
+      if (allowCenterCopy) fd.append("confirm_cross_center_duplicate", "true");
 
       const token = localStorage.getItem("suraksh_token");
 
@@ -1797,9 +1988,9 @@ if (!token) {
       setQuestions(
         r.data.questions
       );
-      setManualReviewInputs({});
       setSelectedTopics([]);
       setBloomDistribution({});
+      setCustomizeBloomDistribution(false);
 
       setShowQuestionBank(true);
 
@@ -1811,46 +2002,30 @@ if (!token) {
       );
 
       setStatus(r.data.held_count
-        ? `${r.data.question_count} questions extracted; ${r.data.held_count} need classification retry or evidence-backed manual review before generation.`
+        ? `${r.data.question_count} questions extracted; ${r.data.held_count} need successful AI classification verification before generation.`
         : `${r.data.question_count} questions extracted; ${r.data.approved_count} approved for paper generation.`);
 
     } catch (e) {
 
       const detail = e.response?.data?.detail;
-      setStatus(typeof detail === "string" ? detail : (detail?.message || "Could not process the file."));
+      if (detail?.code === "CROSS_CENTER_DUPLICATE_CONFIRMATION_REQUIRED") {
+        setCrossCenterDuplicateWarning(true);
+        setStatus(detail.message);
+      } else if (detail?.code === "DUPLICATE_SAME_CENTER") {
+        const references = (detail.existing_banks || []).map((bank) =>
+          `${bank.filename || "existing bank"} (ID ${bank.bank_id})`).join(", ");
+        setPendingUploadFile(null);
+        setExtractionPreview(null);
+        setCrossCenterDuplicateWarning(false);
+        setStatus(`${detail.message}${references ? ` Existing bank: ${references}.` : ""}`);
+      } else {
+        setStatus(typeof detail === "string" ? detail : (detail?.message || "Could not process the file."));
+      }
 
     } finally {
 
       setLoading(false);
 
-    }
-  }
-
-  function updateManualReview(questionId, field, value) {
-    setManualReviewInputs((previous) => ({
-      ...previous,
-      [questionId]: { ...(previous[questionId] || {}), [field]: value },
-    }));
-  }
-
-  async function approveManualQuestion(question) {
-    const review = manualReviewInputs[question.question_id] || {};
-    const evidence = (review.evidence || "").split("\n").map((line) => line.trim()).filter(Boolean);
-    setLoading(true);
-    try {
-      const response = await axios.post(
-        `${API}/question-bank/${bank.bank_id}/questions/${question.question_id}/review-approve`,
-        { bloom_level: review.bloom_level, evidence, note: review.note, topic: review.topic?.trim() || null },
-      );
-      setQuestions((previous) => previous.map((item) =>
-        item.question_id === question.question_id ? response.data.question : item));
-      setBank((previous) => previous ? { ...previous, ...response.data.bank } : previous);
-      setStatus(`Question ${question.id} manually reviewed and approved as ${response.data.question.bloom_level}.`);
-      setManualReviewInputs((previous) => { const next = { ...previous }; delete next[question.question_id]; return next; });
-    } catch (error) {
-      setStatus(error.response?.data?.detail || "Could not save the manual question review.");
-    } finally {
-      setLoading(false);
     }
   }
 
@@ -1879,6 +2054,11 @@ if (!token) {
   async function generate() {
 
     if (!bank) return;
+
+    if (customizeBloomDistribution && Object.values(bloomDistribution).reduce((sum, value) => sum + Number(value || 0), 0) !== Number(count)) {
+      setStatus(`Custom Bloom counts must total exactly ${count}.`);
+      return;
+    }
 
     if (
       count < 1 ||
@@ -1911,10 +2091,10 @@ if (!token) {
             number_of_questions:
               Number(count),
             topics: selectedTopics,
-            bloom_distribution: Object.fromEntries(
+            bloom_distribution: customizeBloomDistribution ? Object.fromEntries(
               Object.entries(bloomDistribution).filter(([, value]) => Number(value) > 0)
                 .map(([level, value]) => [level, Number(value)])
-            ),
+            ) : {},
             exam_name: name,
           }
         );
@@ -2218,6 +2398,35 @@ if (!token) {
             onChange={upload}
           />
 
+          {crossCenterDuplicateWarning && !extractionPreview && (
+            <div className="login-error" role="alert">
+              <p>The same source file is already stored by another center. This will create a separate copy owned by your center; question content and review status will not be shared.</p>
+              <button type="button" disabled={loading} onClick={continueCrossCenterDuplicatePreview}>
+                Confirm this center-owned copy and continue
+              </button>
+              <button type="button" className="secondary-button" disabled={loading} onClick={() => {
+                setPendingUploadFile(null);
+                setCrossCenterDuplicateWarning(false);
+                setStatus("Duplicate source upload cancelled.");
+              }}>Cancel</button>
+            </div>
+          )}
+
+          {crossCenterDuplicateWarning && extractionPreview && (
+            <div className="login-error" role="alert">
+              <p>{status} This file will remain a separate copy owned by your center.</p>
+              <button type="button" disabled={loading} onClick={() => confirmUpload({ confirmCrossCenterDuplicate: true })}>
+                Confirm separate center copy and classify
+              </button>
+              <button type="button" className="secondary-button" disabled={loading} onClick={() => {
+                setPendingUploadFile(null);
+                setExtractionPreview(null);
+                setCrossCenterDuplicateWarning(false);
+                setStatus("Duplicate source upload cancelled.");
+              }}>Cancel</button>
+            </div>
+          )}
+
           {extractionPreview && (
             <div className="extraction-preview" role="region" aria-label="Question extraction report">
               <h3>Extraction report: {extractionPreview.filename}</h3>
@@ -2238,10 +2447,10 @@ if (!token) {
                   <li key={`${question.source_number}-${index}`}><strong>Source question {question.source_number}</strong><div>{question.text}</div></li>
                 ))}
               </ol>
-              <button type="button" className="primary-button" onClick={confirmUpload} disabled={loading || extractionPreview.report.accepted_questions === 0 || extractionPreview.report.ocr_required_pages.length > 0}>
-                {extractionPreview.report.ocr_required_pages.length > 0 ? "OCR required before classification" : "Confirm and classify"}
+              <button type="button" className="primary-button" onClick={() => confirmUpload({ confirmCrossCenterDuplicate: Boolean(extractionPreview.report.cross_center_duplicate) })} disabled={loading || crossCenterDuplicateWarning || extractionPreview.report.accepted_questions === 0 || extractionPreview.report.ocr_required_pages.length > 0}>
+                {extractionPreview.report.ocr_required_pages.length > 0 ? "OCR required before classification" : extractionPreview.report.cross_center_duplicate ? "Confirm separate copy and classify" : "Confirm and classify"}
               </button>
-              <button type="button" className="secondary-button" onClick={() => { setPendingUploadFile(null); setExtractionPreview(null); setStatus("Upload cancelled before classification."); }}>Cancel</button>
+              <button type="button" className="secondary-button" onClick={() => { setPendingUploadFile(null); setExtractionPreview(null); setCrossCenterDuplicateWarning(false); setStatus("Upload cancelled before classification."); }}>Cancel</button>
             </div>
           )}
 
@@ -2269,6 +2478,8 @@ if (!token) {
 )}
 
         </section>
+
+        <SavedQuestionBankReview />
 
         <section className="card">
 
@@ -2322,17 +2533,38 @@ if (!token) {
             {!questions.some((q) => q.topic) && <p className="hint">No explicit Unit, Module, Topic, or Chapter headings were identified in this source.</p>}
           </fieldset>
 
-          <fieldset className="blueprint-fieldset">
-            <legend>Minimum Bloom level counts (optional)</legend>
-            {["Remember", "Understand", "Apply", "Analyze", "Evaluate", "Create"].map((level) => (
-              <label className="blueprint-count" key={level}>
-                {level}
-                <input type="number" min="0" max={count} value={bloomDistribution[level] ?? 0}
-                  onChange={(event) => setBloomDistribution((previous) => ({ ...previous, [level]: event.target.value }))} />
-              </label>
-            ))}
-          </fieldset>
-          <p className="hint">Only APPROVED questions are eligible. Bloom counts are minimum targets; generation fails with availability details when a target cannot be met. Unmarked questions are not assigned invented marks.</p>
+          <section className="blueprint-fieldset" aria-live="polite">
+            <strong>Automatic Bloom distribution</strong>
+            {automaticBloomDistribution?.error ? <p className="hint">{automaticBloomDistribution.error}</p> : automaticBloomDistribution ? (
+              <div className="bloom-distribution-preview">
+                {["Remember", "Understand", "Apply", "Analyze", "Evaluate", "Create"].map((level) => (
+                  <span key={level}>{level}: <strong>{automaticBloomDistribution[level] || 0}</strong></span>
+                ))}
+              </div>
+            ) : <p className="hint">Calculating from approved questions and the selected topics…</p>}
+            <label className="blueprint-choice">
+              <input type="checkbox" checked={customizeBloomDistribution} onChange={(event) => {
+                const enabled = event.target.checked;
+                setCustomizeBloomDistribution(enabled);
+                if (enabled && automaticBloomDistribution && !automaticBloomDistribution.error) {
+                  setBloomDistribution(automaticBloomDistribution);
+                }
+              }} />
+              Customize level counts
+            </label>
+            {customizeBloomDistribution && <>
+              <div className="bloom-distribution-preview">
+                {["Remember", "Understand", "Apply", "Analyze", "Evaluate", "Create"].map((level) => (
+                  <label className="blueprint-count" key={level}>{level}
+                    <input type="number" min="0" max={count} value={bloomDistribution[level] ?? 0}
+                      onChange={(event) => setBloomDistribution((previous) => ({ ...previous, [level]: event.target.value }))} />
+                  </label>
+                ))}
+              </div>
+              <p className="hint">Custom counts must total {count}. Only approved questions are eligible.</p>
+            </>}
+          </section>
+          <p className="hint">Only APPROVED questions are eligible. The distribution is calculated from the configured weighted policy and available questions. Unmarked questions are not assigned invented marks.</p>
 
           <button
             disabled={!bank || loading}
@@ -2385,42 +2617,18 @@ if (!token) {
                     />
                     <small className="question-metadata">
                       {q.topic ? `Topic: ${q.topic} · ` : "Topic: Unspecified · "}
-                      {q.bloom_level ? `Bloom: ${q.bloom_level} · ` : "Bloom: pending · "}
-                      {q.classification_status === "HELD" ? `HOLD: ${q.hold_reason || "manual review required"}` : q.classification_status}
+                      {q.bloom_level ? `Saved Bloom: ${q.bloom_level} · ` : "Saved Bloom: unresolved · "}
+                      {q.classification_status === "HELD" ? `HOLD: ${q.hold_reason || "AI verification required"}` : `${q.classification_status}${q.approval_method ? ` · ${q.approval_method.toLowerCase()} approval` : ""}`}
                     </small>
+                    {q.explanation && <p><strong>Classifier rationale:</strong> {q.explanation}</p>}
+                    {q.confidence != null && <small className="question-metadata">Suggestion confidence: {Number(q.confidence).toFixed(2)} · verification: {q.verification_status || "not available"}</small>}
+                    {Array.isArray(q.evidence) && q.evidence.length > 0 && <div className="classification-evidence"><strong>Saved classification evidence</strong><ul>{q.evidence.map((item, index) => <li key={index}>{typeof item === "string" ? item : (item?.text || item?.quote || JSON.stringify(item))}</li>)}</ul></div>}
                     {q.classification_status === "HELD" && (
                       <div className="manual-question-review">
-                        <strong>Review this question before it can be used</strong>
-                        <p className="hint">Select the Bloom level based on the cognitive task, provide exact evidence quoted from the question, and record your rationale. Approval is recorded as manual review.</p>
-                        <div className="manual-review-fields">
-                          <label>Bloom level
-                            <select value={manualReviewInputs[q.question_id]?.bloom_level || ""}
-                              onChange={(event) => updateManualReview(q.question_id, "bloom_level", event.target.value)}>
-                              <option value="">Choose a level</option>
-                              {["Remember", "Understand", "Apply", "Analyze", "Evaluate", "Create"].map((level) => <option key={level}>{level}</option>)}
-                            </select>
-                          </label>
-                          <label>Topic (optional; assign only after review)
-                            <input maxLength={80} value={manualReviewInputs[q.question_id]?.topic || ""}
-                              onChange={(event) => updateManualReview(q.question_id, "topic", event.target.value)} />
-                          </label>
-                        </div>
-                        <label>Exact evidence phrase(s), one per line
-                          <textarea rows="2" value={manualReviewInputs[q.question_id]?.evidence || ""}
-                            onChange={(event) => updateManualReview(q.question_id, "evidence", event.target.value)} />
-                        </label>
-                        <label>Review rationale (at least 20 characters)
-                          <textarea rows="2" minLength={20} maxLength={2000}
-                            value={manualReviewInputs[q.question_id]?.note || ""}
-                            onChange={(event) => updateManualReview(q.question_id, "note", event.target.value)} />
-                        </label>
-                        <div className="manual-review-actions">
-                          <button type="button" className="secondary-button" disabled={loading}
-                            onClick={() => retryQuestionClassification(q)}>Retry AI classification</button>
-                          <button type="button" disabled={loading || !manualReviewInputs[q.question_id]?.bloom_level ||
-                            !manualReviewInputs[q.question_id]?.evidence || (manualReviewInputs[q.question_id]?.note || "").trim().length < 20}
-                            onClick={() => approveManualQuestion(q)}>Approve after manual review</button>
-                        </div>
+                        <strong>Automatic classification pending</strong>
+                        <p className="hint">{q.hold_reason || "AI classification could not be verified. Check the AI configuration and retry."}</p>
+                        <button type="button" className="secondary-button" disabled={loading}
+                          onClick={() => retryQuestionClassification(q)}>Retry AI classification</button>
                       </div>
                     )}
                   </div>

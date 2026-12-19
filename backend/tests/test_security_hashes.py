@@ -6,7 +6,7 @@ from unittest.mock import patch
 from pathlib import Path
 
 from app.config import settings
-from app.services.security import DevelopmentKeyProvider, KmsKeyProvider, SecurityManager, keccak_256
+from app.services.security import DevelopmentKeyProvider, SecurityManager, create_envelope_crypto_provider, keccak_256
 from app.services.storage import SecureObjectStorage
 
 
@@ -34,10 +34,9 @@ class SecurityHashTests(unittest.TestCase):
             corrupted = dict(metadata, pdf_sha256_hash="0" * 64)
             self.assertFalse(manager.verify_package(encrypted, corrupted)["valid"])
 
-    def test_kms_provider_fails_closed_without_real_adapter(self):
-        provider = KmsKeyProvider()
-        with self.assertRaisesRegex(RuntimeError, "No KMS/HSM adapter"):
-            provider.sign_digest(b"digest")
+    def test_production_crypto_operations_fail_closed(self):
+        with self.assertRaisesRegex(RuntimeError, "unavailable in production"):
+            create_envelope_crypto_provider("production", None, "/unused")
 
     def test_encrypted_package_survives_local_storage_and_rejects_tampering(self):
         original_pdf = b"%PDF-1.7\nlocal secure storage test\n%%EOF"

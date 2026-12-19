@@ -58,8 +58,7 @@ class GeminiTopicProvider:
         readiness = self.readiness_provider
         if readiness is not None:
             model = self.config.gemini_model
-            if (readiness.circuit_breaker.is_open() or
-                    not readiness._verified_route_for(model)):
+            if not await readiness.ensure_model_ready(model):
                 return {"topic": "", "confidence": 0, "evidence": []}
         context = ""
         if candidate_topics:

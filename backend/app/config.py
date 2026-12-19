@@ -3,7 +3,7 @@ import os
 from typing import Literal
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -54,7 +54,7 @@ class Settings(BaseSettings):
     database_url: str | None = None
     fabric_audit_url: str = ""
     trusted_proxy_cidrs: str = ""
-    security_key_provider: Literal["development", "kms"] | None = None
+    # Needed to decrypt local development key files used by envelope encryption.
     development_key_secret: str | None = None
 
     jwt_secret: str
@@ -68,6 +68,8 @@ class Settings(BaseSettings):
     gemini_timeout_seconds: int = 45
     gemini_connect_timeout_seconds: float = 8.0
     gemini_readiness_timeout_seconds: float = 15.0
+    gemini_readiness_total_deadline_seconds: float = 20.0
+    gemini_readiness_cache_seconds: float = 15.0
     gemini_request_retries: int = 1
     gemini_max_attempts: int = 3
     gemini_total_request_deadline_seconds: float = 60.0
@@ -77,6 +79,10 @@ class Settings(BaseSettings):
     bloom_confidence_threshold: float = 0.78
     bloom_min_confidence_margin: float = 0.15
     bloom_max_reclassifications: int = 1
+    bloom_distribution_weights: dict[str, float] = Field(default_factory=lambda: {
+        "Remember": 10, "Understand": 20, "Apply": 30,
+        "Analyze": 20, "Evaluate": 10, "Create": 10,
+    })
 
     @field_validator("gemini_api_key", mode="before")
     @classmethod

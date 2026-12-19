@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from .config import settings
 from .services.database import connect_database, validate_database_target
-from .services.security import SecurityManager, create_key_provider
+from .services.security import SecurityManager, create_envelope_crypto_provider
 
 
 QUESTION_COLUMNS = """source_reference, question_text, formatted, unit, marks, confidence,
@@ -165,7 +165,7 @@ def main():
         print("Question rows: total={question_total}, encrypted={question_encrypted}, legacy={question_legacy}, inconsistent={question_inconsistent}".format(**counts))
         print("Attempt rows: total={attempt_total}, encrypted={attempt_encrypted}, legacy={attempt_legacy}, inconsistent={attempt_inconsistent}".format(**counts))
         if args.apply:
-            provider = create_key_provider(settings.app_env, settings.security_key_provider,
+            provider = create_envelope_crypto_provider(settings.app_env,
                 settings.development_key_secret.encode() if settings.development_key_secret else None,
                 str(Path(settings.storage_dir) / "keys")
             )

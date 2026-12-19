@@ -1,4 +1,5 @@
 from pathlib import Path
+import asyncio
 import logging
 from uuid import uuid4
 import json
@@ -26,7 +27,8 @@ from .services.auth import (
     decode_access_token,
     hash_password,
 )
-from fastapi.responses import Response
+from fastapi.responses import RedirectResponse, Response
+from starlette.concurrency import run_in_threadpool
 from .config import settings
 from .services.audit import AuditService
 from .services.extractor import (
@@ -36,11 +38,11 @@ from .services.extractor import (
 from .services.formatter import parse_question
 from .services.metadata import MetadataStore
 from .services.pdf_generator import generate_pdf_bytes
-from .services.security import SecurityManager, create_key_provider
-from .services.selector import select_blueprint_questions
+from .services.security import SecurityManager, create_envelope_crypto_provider
+from .services.selector import calculate_bloom_distribution, select_blueprint_questions
 from .services.storage import SecureObjectStorage
 from .services.schema import ensure_center_schema, ensure_question_bank_schema
-from .services.question_bank_store import QuestionBankStore
+from .services.question_bank_store import QuestionBankStore, DuplicateSourceBankError
 from .services.bloom_classification import BloomClassificationService
 from .services.paper_store import GeneratedPaperStore
 from .services.risk import assess_login_risk, required_face_matches
@@ -65,6 +67,15 @@ app.add_middleware(
     TrustedRequestMetadataMiddleware,
     trusted_proxy_cidrs=settings.trusted_proxy_cidrs,
 )
+
+
+@app.get("/", include_in_schema=False)
+def app_root():
+    if settings.app_env == "development":
+        return RedirectResponse("http://127.0.0.1:5173/", status_code=307)
+    return {"service": "Suraksh API", "status": "running"}
+
+
 security_scheme = HTTPBearer()
 pending_face_sessions = {}
 auth_rate_limiter = SlidingWindowRateLimiter(limit=10, window_seconds=900)
@@ -74,6 +85,7 @@ shared_rate_limiter = DatabaseSlidingWindowRateLimiter()
 active_paper_monitoring = PersistentPaperMonitoringSessions()
 topic_classifier = TopicClassificationService()
 logger = logging.getLogger("suraksh.startup")
+CENTER_REGISTRATION_FACE_TIMEOUT_SECONDS = 60.0
 
 
 @app.on_event("startup")
@@ -247,6 +259,15 @@ def require_master_admin(current_user=Depends(get_current_user)):
     return current_user
 
 
+def require_question_reviewer(current_user=Depends(get_current_user)):
+    """Allow controllers, owning masters, and officers reviewing their own center."""
+    if current_user.get("role") not in {"CONTROLLER", "MASTER_CENTER", "CENTER_OFFICER"}:
+        raise HTTPException(status_code=403, detail="Question review access required.")
+    if current_user.get("role") in {"MASTER_CENTER", "CENTER_OFFICER"} and not current_user.get("center_id"):
+        raise HTTPException(status_code=403, detail="Account is not linked to a center.")
+    return current_user
+
+
 def managed_center_ids(conn, current_user):
     if current_user.get("role") == "CONTROLLER":
         rows = conn.execute("SELECT id FROM exam_centers").fetchall()
@@ -304,6 +325,8 @@ allowed_origins = [
 local_frontend_origins = [
     "http://localhost:5173",
     "http://127.0.0.1:5173",
+    "http://localhost:5174",
+    "http://127.0.0.1:5174",
 ]
 if set(allowed_origins).intersection(local_frontend_origins):
     allowed_origins = list(dict.fromkeys(allowed_origins + local_frontend_origins))
@@ -319,9 +342,8 @@ app.add_middleware(
 
 question_banks = {}
 
-key_provider = create_key_provider(
+key_provider = create_envelope_crypto_provider(
     settings.app_env,
-    settings.security_key_provider,
     settings.development_key_secret.encode() if settings.development_key_secret else None,
     str(ROOT / "keys"),
 )
@@ -358,6 +380,14 @@ def load_question_bank_metadata(bank_id: str, current_user):
     )
 
 
+def list_question_banks(current_user):
+    if current_user.get("role") not in {"CONTROLLER", "MASTER_CENTER", "CENTER_OFFICER"}:
+        raise HTTPException(status_code=403, detail="Question-bank access denied.")
+    return question_bank_store.list_banks(
+        authorizer=lambda resource: ensure_question_bank_source_access(resource, current_user)
+    )
+
+
 def load_generated_paper(paper_id: str, current_user=None):
     authorizer = None
     if current_user is not None:
@@ -365,8 +395,9 @@ def load_generated_paper(paper_id: str, current_user=None):
     paper = paper_store.get(paper_id, authorizer=authorizer)
     if not paper:
         return None
-    paper["questions"] = [q["text"] for q in paper["questions"]]
-    paper["source_numbers"] = [q["source_number"] for q in paper["questions"]]
+    question_records = paper["questions"]
+    paper["source_numbers"] = [q["source_number"] for q in question_records]
+    paper["questions"] = [q["text"] for q in question_records]
     paper["question_ids"] = list(paper["selected_question_ids"])
     paper["secured"] = paper["status"] == "SECURED"
     paper["metadata"] = paper["security_metadata"]
@@ -386,6 +417,12 @@ class GenerateRequest(BaseModel):
         if len(set(topic.strip().casefold() for topic in self.topics)) != len(self.topics):
             raise ValueError("topics must not contain duplicates.")
         return self
+
+
+class DistributionPreviewRequest(BaseModel):
+    bank_id: str
+    number_of_questions: int = Field(ge=1, le=500)
+    topics: list[str] = Field(default_factory=list, max_length=100)
 
 
 class ManualQuestionReviewRequest(BaseModel):
@@ -478,6 +515,7 @@ def get_me(current_user=Depends(get_current_user)):
 @app.post("/api/question-bank/upload")
 async def upload_question_bank(
     file: UploadFile = File(...),
+    confirm_cross_center_duplicate: bool = Form(default=False),
     current_user=Depends(require_master_admin)
 ):
     if not file.filename:
@@ -497,16 +535,25 @@ async def upload_question_bank(
     try:
         ensure_center_schema()
         ensure_question_bank_schema()
-        duplicate_banks = question_bank_store.find_banks_by_source_hash(
+        source_matches = question_bank_store.inspect_source_hash(
             source_sha256, current_user.get("center_id")
         )
     except Exception as exc:
         raise HTTPException(503, "Could not verify whether this question bank is already stored.") from exc
+    duplicate_banks = source_matches["same_center_banks"]
     if duplicate_banks:
         raise HTTPException(
             409,
-            detail={"message": "This exact source file is already stored. Open an existing bank and use an explicit review/reclassification action instead of uploading a duplicate.",
-                    "existing_bank_ids": duplicate_banks},
+            detail={"code": "DUPLICATE_SAME_CENTER", "scope": "same_center",
+                    "message": "This exact source file is already stored in your center. Open the existing bank instead of uploading a duplicate.",
+                    "existing_banks": duplicate_banks},
+        )
+    if source_matches["cross_center_duplicate"] and not confirm_cross_center_duplicate:
+        raise HTTPException(
+            409,
+            detail={"code": "CROSS_CENTER_DUPLICATE_CONFIRMATION_REQUIRED",
+                    "scope": "cross_center", "duplicate_source_warning": True,
+                    "message": "This exact source file is stored by another center. Confirm that this center should keep its own isolated copy before continuing."},
         )
     try:
         raw, questions = extract_questions_from_bytes(file_bytes, file.filename)
@@ -565,7 +612,27 @@ async def upload_question_bank(
             source_sha256=bank["source_sha256"],
             questions=questions,
             source_security_metadata=source_security_metadata,
+            allow_cross_center_duplicate=confirm_cross_center_duplicate,
         )
+    except DuplicateSourceBankError as exc:
+        # This uniquely named encrypted object was written by this request,
+        # but the advisory-locked DB transaction rejected its bank insert.
+        # Remove only that unreferenced race-loser object; ordinary database
+        # failures retain their encrypted object for recoverable reconciliation.
+        try:
+            object_storage.delete(object_name)
+        except Exception:
+            pass
+        detail = {"scope": exc.scope}
+        if exc.scope == "same_center":
+            detail.update({"code": "DUPLICATE_SAME_CENTER",
+                           "message": "This exact source file was uploaded to your center concurrently. Open the existing bank instead.",
+                           "existing_banks": [{"bank_id": bank_id} for bank_id in exc.existing_bank_ids]})
+        else:
+            detail.update({"code": "CROSS_CENTER_DUPLICATE_CONFIRMATION_REQUIRED",
+                           "duplicate_source_warning": True,
+                           "message": "This exact source file was stored by another center while the upload was processing. Explicit confirmation is required to keep a separate center-owned copy."})
+        raise HTTPException(409, detail=detail) from exc
     except Exception as exc:
         # Keep the encrypted object as a recoverable orphan. Never remove the
         # only successfully persisted source copy after a database failure.
@@ -620,11 +687,35 @@ async def upload_question_bank(
 
 @app.post("/api/question-bank/preview")
 async def preview_question_bank(file: UploadFile = File(...),
+                               confirm_cross_center_duplicate: bool = Form(default=False),
                                current_user=Depends(require_master_admin)):
-    """Preview extraction and page diagnostics before any classification or save."""
+    """Check source identity before extraction, then preview only after confirmation."""
     if not file.filename or Path(file.filename).suffix.lower() not in {".pdf", ".pptx"}:
         raise HTTPException(400, "Only PDF and PPTX files are supported.")
     data = await file.read()
+    source_sha256 = hashlib.sha256(data).hexdigest()
+    try:
+        ensure_center_schema()
+        ensure_question_bank_schema()
+        source_matches = question_bank_store.inspect_source_hash(
+            source_sha256, current_user.get("center_id")
+        )
+    except Exception as exc:
+        raise HTTPException(503, "Could not check for an existing question-bank source.") from exc
+    if source_matches["same_center_banks"]:
+        raise HTTPException(409, detail={
+            "code": "DUPLICATE_SAME_CENTER", "scope": "same_center",
+            "message": "This exact source file is already stored in your center. Open the existing bank instead of uploading a duplicate.",
+            "existing_banks": source_matches["same_center_banks"],
+        })
+    if source_matches["cross_center_duplicate"] and not confirm_cross_center_duplicate:
+        return {
+            "filename": Path(file.filename).name,
+            "source_sha256": source_sha256,
+            "duplicate_source_warning": True,
+            "requires_confirmation": True,
+            "message": "This exact source file is stored by another center. Confirm that this center should keep its own isolated copy before extracting or classifying it.",
+        }
     try:
         _, questions, report = extract_questions_with_diagnostics_from_bytes(data, file.filename)
     except Exception as exc:
@@ -632,7 +723,9 @@ async def preview_question_bank(file: UploadFile = File(...),
         raise HTTPException(400, "Could not extract readable text from this document.") from exc
     report["classification_started"] = False
     report["question_count"] = len(questions)
+    report["cross_center_duplicate"] = source_matches["cross_center_duplicate"]
     return {"filename": Path(file.filename).name, "report": report,
+            "source_sha256": source_sha256,
             "questions": [{"source_number": q["source_number"],
                            "source_reference": q["source_reference"],
                            "text": q["text"]} for q in questions]}
@@ -688,13 +781,30 @@ def get_questions(
 
     ensure_question_bank_source_access(bank, current_user)
 
-    return {
+    return Response(
+        content=json.dumps({
         "count": len(bank["questions"]),
         "approved_count": bank["approved_count"],
         "held_count": bank["held_count"],
         "status": bank["status"],
         "questions": bank["questions"],
-    }
+        }, default=str),
+        media_type="application/json",
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache",
+                 "X-Content-Type-Options": "nosniff"},
+    )
+
+
+@app.get("/api/question-bank")
+def list_question_banks_api(current_user=Depends(get_current_user)):
+    """List metadata for banks visible to this controller or exact-center user."""
+    ensure_question_bank_schema()
+    return Response(
+        content=json.dumps({"banks": list_question_banks(current_user)}, default=str),
+        media_type="application/json",
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache",
+                 "X-Content-Type-Options": "nosniff"},
+    )
 
 
 @app.post("/api/question-bank/{bank_id}/questions/{question_id}/review-approve")
@@ -702,20 +812,21 @@ def manually_approve_question(
     bank_id: str,
     question_id: str,
     review: ManualQuestionReviewRequest,
-    current_user=Depends(require_master_admin),
+    current_user=Depends(require_question_reviewer),
 ):
     """Approve an uncertain question only after explicit evidence-backed review."""
     ensure_question_bank_schema()
-    bank = load_question_bank(bank_id, current_user)
+    bank = load_question_bank(bank_id, current_user, source_access=True)
     if not bank:
         raise HTTPException(status_code=404, detail="Question bank not found.")
-    ensure_master_resource_access(bank, current_user)
+    ensure_question_bank_source_access(bank, current_user)
     if not any(question["question_id"] == question_id for question in bank["questions"]):
         raise HTTPException(status_code=404, detail="Question not found in this question bank.")
     try:
         result = question_bank_store.approve_manual_review(
             bank_id, question_id, bloom_level=review.bloom_level,
             evidence=review.evidence, note=review.note, topic=review.topic,
+            reviewer=current_user.get("username"),
         )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -729,8 +840,13 @@ def manually_approve_question(
     })
     refreshed = load_question_bank(bank_id, current_user)
     question = next(item for item in refreshed["questions"] if item["question_id"] == question_id)
-    return {"question": question, "bank": {key: refreshed[key] for key in
-            ("status", "question_count", "approved_count", "held_count")}}
+    return Response(
+        content=json.dumps({"question": question, "bank": {key: refreshed[key] for key in
+            ("status", "question_count", "approved_count", "held_count")}}, default=str),
+        media_type="application/json",
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache",
+                 "X-Content-Type-Options": "nosniff"},
+    )
 
 
 @app.post("/api/question-bank/{bank_id}/questions/{question_id}/reclassify")
@@ -738,21 +854,32 @@ async def reclassify_question(
     bank_id: str,
     question_id: str,
     request: Request,
-    current_user=Depends(require_master_admin),
+    current_user=Depends(require_question_reviewer),
 ):
     """Explicitly retry bounded Bloom classification for a held/pending row."""
     enforce_rate_limit(auth_rate_limiter, f"question-reclassify:{current_user.get('sub')}", request)
     ensure_question_bank_schema()
-    bank = load_question_bank(bank_id, current_user)
+    bank = load_question_bank(bank_id, current_user, source_access=True)
     if not bank:
         raise HTTPException(status_code=404, detail="Question bank not found.")
-    ensure_master_resource_access(bank, current_user)
+    ensure_question_bank_source_access(bank, current_user)
     question = next((item for item in bank["questions"] if item["question_id"] == question_id), None)
     if question is None:
         raise HTTPException(status_code=404, detail="Question not found in this question bank.")
     if question.get("classification_status") not in {"HELD", "PENDING"}:
         raise HTTPException(status_code=409, detail="Only HOLD or pending questions can be reclassified.")
     result = await bloom_classifier.classify_question(question)
+    if result.get("status") == "APPROVED":
+        # Retrying an uncertain question may improve its evidence, but only a
+        # separate, explicit reviewer action can move a held row into selection.
+        result["status"] = "HELD"
+        result["hold_reason"] = "Reclassification completed. Explicit faculty review is still required before paper generation."
+        validation = result.setdefault("validation", {})
+        validation.update({"decision": "RECLASSIFIED_REQUIRES_REVIEW", "verified": False})
+        result["events"] = [event for event in result.get("events", [])
+                             if event.get("event") != "QUESTION_AUTO_APPROVED"]
+        result["events"].append({"event": "QUESTION_RECLASSIFIED_REQUIRES_REVIEW",
+                                 "bloom_level": (result.get("classification") or {}).get("bloom_level")})
     question_bank_store.save_classification(bank_id, question_id, result)
     audit.record_local({
         "event": "QUESTION_RECLASSIFICATION_RETRIED",
@@ -763,8 +890,13 @@ async def reclassify_question(
     })
     refreshed = load_question_bank(bank_id, current_user)
     updated_question = next(item for item in refreshed["questions"] if item["question_id"] == question_id)
-    return {"question": updated_question, "status": result.get("status"),
-            "hold_reason": result.get("hold_reason")}
+    return Response(
+        content=json.dumps({"question": updated_question, "status": result.get("status"),
+                            "hold_reason": result.get("hold_reason")}, default=str),
+        media_type="application/json",
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache",
+                 "X-Content-Type-Options": "nosniff"},
+    )
 class LoginRequest(BaseModel):
     username: str
     password: str
@@ -941,22 +1073,31 @@ def _validate_center_registration_fields(name, code, username, password):
 async def _registration_face_embedding(files: list[UploadFile]):
     if len(files) < 3:
         raise HTTPException(status_code=400, detail="Capture your face with at least 3 camera frames.")
+    if len(files) > 5:
+        raise HTTPException(status_code=400, detail="No more than five camera frames are accepted.")
     frames = []
-    for file in files[:5]:
+    for file in files:
         image_bytes = await file.read()
         if not image_bytes:
             raise HTTPException(status_code=400, detail="An empty camera frame was received.")
+        if len(image_bytes) > 5 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="Camera frame exceeds the allowed size.")
         frames.append(image_bytes)
     try:
-        liveness = check_liveness(frames)
+        liveness = await run_in_threadpool(check_liveness, frames)
         if not liveness["live"]:
             raise HTTPException(
                 status_code=400,
                 detail=f"Face registration liveness check failed: {liveness['reason']}. Please move your head slightly and capture again.",
             )
-        return json.dumps(encode_face(frames[-1]))
+        encoding = await run_in_threadpool(encode_face, frames[-1])
+        return json.dumps(encoding)
+    except HTTPException:
+        raise
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Face verification could not be completed. Check the camera frames and try again.") from exc
 
 
 @app.post("/api/auth/center-registration-requests")
@@ -972,7 +1113,6 @@ async def request_center_registration(
     """Register Master Centers immediately and Sub-Centers under their selected Master."""
     ensure_center_schema()
     name, code, username = _validate_center_registration_fields(name, code, username, password)
-    face_embedding = await _registration_face_embedding(files)
 
     if center_type == "MASTER_CENTER":
         if parent_center_id is not None:
@@ -987,8 +1127,53 @@ async def request_center_registration(
         account_role = "CENTER_OFFICER"
         is_active = True
 
+    # Reject common validation failures before the expensive biometric liveness
+    # and embedding work. The same checks remain inside the write transaction
+    # below to protect against concurrent registrations.
+    registration_db_options = {"connect_timeout": 5, "options": "-c statement_timeout=10000"}
     try:
-        with connect_database() as conn:
+        with connect_database(**registration_db_options) as conn:
+            duplicate = conn.execute(
+                """SELECT EXISTS(SELECT 1 FROM exam_centers WHERE LOWER(code)=LOWER(%s)),
+                          EXISTS(SELECT 1 FROM users WHERE LOWER(username)=LOWER(%s))""",
+                (code, username),
+            ).fetchone()
+            if duplicate[0]:
+                raise HTTPException(status_code=409, detail="Center code is already registered.")
+            if duplicate[1]:
+                raise HTTPException(status_code=409, detail="Username is already registered.")
+            if parent_center_id is not None:
+                parent = conn.execute(
+                    """SELECT ec.id FROM exam_centers ec
+                       WHERE ec.id=%s AND ec.is_active=TRUE
+                         AND EXISTS (SELECT 1 FROM users u WHERE u.center_id=ec.id
+                                     AND u.role='MASTER_CENTER' AND u.is_active=TRUE)""",
+                    (parent_center_id,),
+                ).fetchone()
+                if not parent:
+                    raise HTTPException(status_code=404, detail="Choose the Master Center for this Sub-Center.")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.error("Center registration preflight failed (%s).", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Could not validate center registration. Please try again.") from exc
+
+    try:
+        face_embedding = await asyncio.wait_for(
+            _registration_face_embedding(files),
+            timeout=CENTER_REGISTRATION_FACE_TIMEOUT_SECONDS,
+        )
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(status_code=504, detail="Face verification timed out. No center account was created; please try again.") from exc
+
+    try:
+        with connect_database(**registration_db_options) as conn:
+            registration_locks = sorted({
+                int.from_bytes(hashlib.sha256(f"center-code:{code.casefold()}".encode("utf-8")).digest()[:8], "big", signed=True),
+                int.from_bytes(hashlib.sha256(f"center-username:{username.casefold()}".encode("utf-8")).digest()[:8], "big", signed=True),
+            })
+            for registration_lock in registration_locks:
+                conn.execute("SELECT pg_advisory_xact_lock(%s)", (registration_lock,))
             if parent_center_id is not None:
                 parent = conn.execute(
                     """
@@ -1036,8 +1221,13 @@ async def request_center_registration(
             ).fetchone()
             user_id = user[0]
             conn.commit()
+    except HTTPException:
+        raise
     except psycopg.errors.UniqueViolation as exc:
         raise HTTPException(status_code=409, detail="Center code or username is already registered.") from exc
+    except Exception as exc:
+        logger.error("Center registration database transaction failed (%s).", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Center registration could not be saved. Please try again.") from exc
 
     audit.record(
         {
@@ -1081,11 +1271,16 @@ def generate_question_paper(
     blueprint = {
         "number_of_questions": request.number_of_questions,
         "topics": list(dict.fromkeys(topic.strip() for topic in request.topics)),
-        "bloom_distribution": request.bloom_distribution,
+        "bloom_distribution": request.bloom_distribution or None,
+        "bloom_weights": settings.bloom_distribution_weights,
         "total_marks": request.total_marks,
     }
     try:
         selected_records = select_blueprint_questions(bank["questions"], blueprint)
+        actual_distribution = {level: sum(1 for record in selected_records
+                                          if record.get("bloom_level") == level)
+                               for level in ("Remember", "Understand", "Apply", "Analyze", "Evaluate", "Create")}
+        blueprint["bloom_distribution"] = actual_distribution
         if request.total_marks is not None:
             if any(record.get("marks") is None for record in selected_records):
                 raise ValueError("Total marks cannot be validated because selected questions have no stored marks.")
@@ -1148,6 +1343,27 @@ def generate_question_paper(
         "generation_mode": "topic_and_bloom_blueprint",
     })
     return result
+
+
+@app.post("/api/exam/bloom-distribution")
+def preview_bloom_distribution(
+    request: DistributionPreviewRequest,
+    current_user=Depends(require_master_admin),
+):
+    ensure_question_bank_schema()
+    bank = load_question_bank(request.bank_id, current_user)
+    if not bank:
+        raise HTTPException(404, "Question bank not found.")
+    ensure_master_resource_access(bank, current_user)
+    try:
+        distribution = calculate_bloom_distribution(
+            bank["questions"], request.number_of_questions,
+            request.topics, settings.bloom_distribution_weights,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"number_of_questions": request.number_of_questions,
+            "topics": request.topics, "bloom_distribution": distribution}
 
 
 @app.get("/api/exam/generated-papers")
@@ -1815,29 +2031,6 @@ def get_security_metadata(
     }
 
 
-@app.post("/api/controller/key-rotation")
-def rotate_paper_wrapping_key(dry_run: bool = Query(False), current_user=Depends(get_current_user)):
-    """Dry-run or rotate every persisted envelope under the active wrapping key."""
-    if current_user.get("role") != "CONTROLLER":
-        raise HTTPException(status_code=403, detail="Controller authorization is required for key rotation.")
-    try:
-        result = metadata_store.rotate_all_envelopes(
-            security,
-            dry_run=dry_run,
-            progress=lambda event: audit.record_local({
-                **event, "actor": current_user.get("sub"),
-            }),
-        )
-    except Exception as exc:
-        audit.record_local({"event": "ENVELOPE_KEY_ROTATION_FAILED", "actor": current_user.get("sub")})
-        raise HTTPException(status_code=503, detail="Key rotation did not complete; old key versions were retained and retry is safe.") from exc
-    audit.record_local({
-        "event": "ENVELOPE_KEY_ROTATION_DRY_RUN" if dry_run else "ENVELOPE_KEY_ROTATION_COMPLETED",
-        "actor": current_user.get("sub"), **result,
-    })
-    return result
-
-
 @app.post("/api/exam/{paper_id}/verify")
 def verify_secure_paper(
     paper_id: str,
@@ -2117,7 +2310,7 @@ async def start_paper_monitoring(
                                      "paper_id": paper_id, "reason": "CAMERA_FRAME_TOO_LARGE"})
         raise HTTPException(status_code=413, detail="Camera frame exceeds the allowed size.")
     try:
-        liveness = check_liveness(frames)
+        liveness = await run_in_threadpool(check_liveness, frames)
     except Exception:
         record_local_security_event({"event": "PAPER_MONITORING_FAILED", "actor": current_user.get("username"),
                                      "paper_id": paper_id, "reason": "CAMERA_OR_FRAME_PROCESSING_FAILED"})
@@ -2143,7 +2336,8 @@ async def start_paper_monitoring(
                       "reason": liveness.get("reason", "FACE_NOT_ENROLLED")})
         raise HTTPException(status_code=403, detail="Face liveness verification failed or no face is enrolled.")
     try:
-        match = compare_faces(face_row[0], encode_face(frames[-1]))
+        encoding = await run_in_threadpool(encode_face, frames[-1])
+        match = await run_in_threadpool(compare_faces, face_row[0], encoding)
     except ValueError:
         match = {"matched": False}
     if not match.get("matched"):
@@ -2181,11 +2375,11 @@ async def check_paper_monitoring(
     try:
         if not image_bytes:
             raise ValueError("empty")
-        encoding = encode_face(image_bytes)
+        encoding = await run_in_threadpool(encode_face, image_bytes)
         failure_reason = "REGISTERED_FACE_MISMATCH"
         with connect_database() as conn:
             row = conn.execute("SELECT face_embedding FROM users WHERE id = %s AND is_active = TRUE", (int(current_user["sub"]),)).fetchone()
-        result = compare_faces(row[0], encoding) if row and row[0] else {"matched": False}
+        result = await run_in_threadpool(compare_faces, row[0], encoding) if row and row[0] else {"matched": False}
     except ValueError as exc:
         failure_reason = "MULTIPLE_FACES_DETECTED" if "Multiple faces" in str(exc) else "UNKNOWN_OR_UNREADABLE_FACE"
         result = {"matched": False}
@@ -2309,7 +2503,7 @@ async def enroll_face(
         if not image_bytes:
             raise ValueError("No image received")
 
-        face_encoding = encode_face(image_bytes)
+        face_encoding = await run_in_threadpool(encode_face, image_bytes)
 
     except ValueError as exc:
         raise HTTPException(
@@ -2405,7 +2599,7 @@ async def verify_liveness(
         frame_bytes_list.append(image_bytes)
 
     try:
-        result = check_liveness(frame_bytes_list)
+        result = await run_in_threadpool(check_liveness, frame_bytes_list)
     except Exception:
         if current_user.get("token_use") == "preauth":
             record_preauth_failure(current_user, request, "LIVENESS_PROCESSING_FAILED")
@@ -2466,7 +2660,7 @@ async def verify_face(
         if not image_bytes or len(image_bytes) > 5 * 1024 * 1024:
             raise ValueError("Invalid face capture")
 
-        captured_encoding = encode_face(image_bytes)
+        captured_encoding = await run_in_threadpool(encode_face, image_bytes)
 
     except Exception:
         if session:
@@ -2509,7 +2703,7 @@ async def verify_face(
     stored_encoding = row[0]
 
     try:
-        result = compare_faces(stored_encoding, captured_encoding)
+        result = await run_in_threadpool(compare_faces, stored_encoding, captured_encoding)
     except Exception:
         if session:
             record_preauth_failure(current_user, request, "FACE_MATCH_PROCESSING_FAILED")
