@@ -92,16 +92,11 @@ POSTGRES_DSN=<your-supabase-postgresql-connection-string>
 FABRIC_AUDIT_URL=
 
 # Keep this in backend/.env only; never place it in frontend configuration.
-GEMINI_API_KEY=<your-gemini-api-key>
-GEMINI_MODEL=gemini-3.8-flash
-GEMINI_VERIFIER_MODEL=gemini-3.6-flash
-GEMINI_TIMEOUT_SECONDS=45
-GEMINI_REQUEST_RETRIES=1
-GEMINI_MAX_ATTEMPTS=3
-GEMINI_TOTAL_REQUEST_DEADLINE_SECONDS=60
-GEMINI_CIRCUIT_FAILURE_THRESHOLD=3
-GEMINI_CIRCUIT_COOLDOWN_SECONDS=30
-GEMINI_CIRCUIT_MAX_COOLDOWN_SECONDS=300
+GROQ_API_KEY=<your-groq-api-key>
+GROQ_MODEL=<current-groq-model-id>
+GROQ_TIMEOUT_SECONDS=45
+GROQ_REQUEST_PACING_SECONDS=1.2
+GROQ_VERIFIER_STRATEGY=rubric_crosscheck
 BLOOM_CONFIDENCE_THRESHOLD=0.78
 BLOOM_MIN_CONFIDENCE_MARGIN=0.15
 BLOOM_MAX_RECLASSIFICATIONS=1
@@ -116,18 +111,17 @@ loads a separate `backend/.env.development` file and accepts only a PostgreSQL
 URL with a loopback host and a database name ending in `_dev`. Development
 object storage uses `backend/storage_dev/local_objects`; it does not call Supabase.
 
-For local Bloom/topic classification, set `GEMINI_API_KEY` in this active
-`backend/.env.development` file (or export it in the backend process
-environment). The backend reports only whether the key is configured and the
-selected model names; it never logs the key. The authenticated
-`GET /api/controller/gemini-readiness` endpoint checks the active process
-configuration without a network request. Add `?check_connectivity=true` only
-when you explicitly want a minimal authenticated request to the configured
-models. Controllers can explicitly request a probe with
-`POST /api/controller/gemini-connectivity/retry`. Transient requests use a
-bounded retry/deadline policy and a per-process circuit breaker. A missing key
-or unverified connectivity keeps questions on HOLD without sending question
-content.
+For AI topic and Bloom classification, set `GROQ_API_KEY` and `GROQ_MODEL` in
+the active `backend/.env.development` file (or the backend process environment).
+The key stays in the backend. The authenticated
+`GET /api/controller/groq-readiness?check_connectivity=true` endpoint checks the
+exact configured model against Groq's model inventory and sends a harmless
+structured-JSON probe. No Gemini fallback exists. Classification jobs are
+persisted in PostgreSQL, run through a single paced worker, and remain queued
+with bounded backoff after transient errors and 429 `Retry-After` responses.
+The configured verification strategy is a rubric cross-check through the same
+Groq model; it is not independent-provider verification and is reported that
+way in audit data.
 
 From the repository root, create the private development settings file and
 replace its placeholders with a local-only password and a long random JWT
@@ -230,7 +224,7 @@ The backend creates or extends `exam_centers`, `users`, and `paper_assignments` 
 
 ### Automated Bloom classification (Stage 1)
 
-After upload confirmation, the system classifies every extracted question using the Gemini Interactions API and saves the result, explanation, evidence, and six confidence scores. Automatic approval requires valid classifier and verifier results that agree and pass the configured confidence and score-margin thresholds; when automatic reclassification is enabled, its result must also agree and pass those thresholds. Invalid, uncertain, unavailable, or conflicting results remain held for optional evidence-backed faculty review. Paper generation calculates a weighted Bloom distribution from approved questions and selected topics, reports shortages, and persists the actual distribution and selected question IDs in `generated_papers`. Faculty can optionally customize the level counts. The default weights (Remember 10, Understand 20, Apply 30, Analyze 20, Evaluate 10, Create 10) are configurable with `BLOOM_DISTRIBUTION_WEIGHTS` as a JSON object.
+After upload confirmation, a durable worker classifies each extracted question through the configured Groq model. One structured response contains its topic, Revised Bloom level, six normalized scores, evidence, rationale, and confidence. The backend validates each field and applies the existing confidence and score-margin thresholds. A separately prompted rubric cross-check and optional reclassification use the same Groq provider/model; they do not constitute independent-provider verification. Invalid, uncertain, unavailable, or conflicting results remain ineligible. Standard question-paper generation can select valid extracted questions without AI classification. Bloom-based generation uses only questions that passed the AI validation rules, calculates the requested distribution, reports shortages, and persists the actual distribution and selected question IDs in `generated_papers`. Faculty can optionally customize the level counts. The default weights (Remember 10, Understand 20, Apply 30, Analyze 20, Evaluate 10, Create 10) are configurable with `BLOOM_DISTRIBUTION_WEIGHTS` as a JSON object.
 
 Apply `backend/migrations/002_question_banks_and_bloom.sql` and then `003_topics_blueprints_generated_papers.sql` after the center hierarchy migration when managing the database manually. These are additive; this change did not apply them. Approval provenance is stored in the encrypted classification validation payload, so no schema migration is needed. The application also ensures the matching tables when question-bank APIs are first used. Classification thresholds, retry limits, and distribution weights are configurable through the backend environment. Unit and marks fields remain unset unless explicit source metadata is available; the classifier does not invent them.
 

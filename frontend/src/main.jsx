@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { Suspense, lazy, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import axios from "axios";
 import "./style.css";
@@ -7,12 +7,106 @@ import {
   centerRegistrationError,
   runSubmissionOnce,
 } from "./registration_submission.js";
+import { IntroScreen } from "./components/IntroScreen.jsx";
+import { AuthShowcase } from "./components/AuthShowcase.jsx";
+import { CameraVerification } from "./components/CameraVerification.jsx";
 
-const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8000")
-  .replace(/\/+$/, "");
-const API = `${API_BASE_URL}/api`;
+const DashboardView = lazy(() =>
+  import("./WorkspaceViews.jsx").then((m) => ({ default: m.DashboardView }))
+);
+const UploadDocumentsView = lazy(() =>
+  import("./WorkspaceViews.jsx").then((m) => ({ default: m.UploadDocumentsView }))
+);
+const QuestionLibraryView = lazy(() =>
+  import("./WorkspaceViews.jsx").then((m) => ({ default: m.QuestionLibraryView }))
+);
+const UserManagementView = lazy(() =>
+  import("./WorkspaceViews.jsx").then((m) => ({ default: m.UserManagementView }))
+);
+const SettingsView = lazy(() =>
+  import("./WorkspaceViews.jsx").then((m) => ({ default: m.SettingsView }))
+);
+import {
+  AlertBanner,
+  Avatar,
+  Badge,
+  Button,
+  Card,
+  CardHeader,
+  ConfirmModal,
+  Dropdown,
+  EmptyState,
+  Field,
+  Input,
+  LoadingState,
+  Modal,
+  PageHeader,
+  Select,
+  Toast,
+} from "./components/ui.jsx";
+import {
+  IconActivity,
+  IconArrowRight,
+  IconBuilding,
+  IconChevronDown,
+  IconChevronRight,
+  IconCopy,
+  IconDashboard,
+  IconDownload,
+  IconEye,
+  IconEyeOff,
+  IconFilePlus,
+  IconFileText,
+  IconFolder,
+  IconHistory,
+  IconKey,
+  IconLibrary,
+  IconLock,
+  IconLogOut,
+  IconMenu,
+  IconPanelLeft,
+  IconRefresh,
+  IconSearch,
+  IconSettings,
+  IconShield,
+  IconTrash,
+  IconUpload,
+  IconUsers,
+  SurakshLogo,
+} from "./components/Icons.jsx";
+import { API, API_BASE_URL } from "./apiConfig.js";
+
 const sharedPaperId = new URLSearchParams(window.location.search).get("paper");
 const sharedToken = new URLSearchParams(window.location.hash.slice(1)).get("token");
+
+function formatDate(value) {
+  if (!value) return "—";
+  try {
+    return new Date(value).toLocaleString(undefined, {
+      year: "numeric",
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  } catch {
+    return String(value);
+  }
+}
+
+function fileExt(filename = "") {
+  const lower = String(filename).toLowerCase();
+  if (lower.endsWith(".pptx")) return "PPTX";
+  if (lower.endsWith(".pdf")) return "PDF";
+  return "DOC";
+}
+
+function roleLabel(role) {
+  if (role === "CONTROLLER") return "System Controller";
+  if (role === "MASTER_CENTER") return "Master Center";
+  if (role === "CENTER_OFFICER") return "Center Officer";
+  return role || "User";
+}
 
 function registrationRequestError(error, fallback) {
   if (!error.response) {
@@ -35,9 +129,27 @@ async function captureFaceJpeg(video, maxEdge = 640, quality = 0.82) {
   return blob;
 }
 
-// ============================================================
-// LOGIN
-// ============================================================
+const NAV_META = {
+  dashboard: { group: "Overview", label: "Dashboard" },
+  upload: { group: "Question Bank", label: "Upload Documents" },
+  banks: { group: "Question Bank", label: "Question Banks" },
+  library: { group: "Question Bank", label: "Question Library" },
+  "create-paper": { group: "Question Papers", label: "Create Question Paper" },
+  "generated-papers": { group: "Question Papers", label: "Generated Papers" },
+  "paper-history": { group: "Question Papers", label: "Paper History" },
+  centers: { group: "Administration", label: "Examination Centers" },
+  users: { group: "Administration", label: "User Management" },
+  audit: { group: "Administration", label: "Activity & Audit Logs" },
+  settings: { group: "Administration", label: "Settings" },
+};
+
+/* ============================================================================
+   AUTH — SPLIT ENTERPRISE LOGIN, FACE VERIFICATION & CENTER REGISTRATION
+   ============================================================================ */
+
+function AuthHero() {
+  return <AuthShowcase />;
+}
 
 function FaceRegistrationCapture({ frames, onCapture }) {
   const videoRef = useRef(null);
@@ -103,25 +215,29 @@ function FaceRegistrationCapture({ frames, onCapture }) {
   }
 
   return (
-    <section className="face-registration-box">
+    <section className="sx-face-reg-box">
       <strong>Face registration</strong>
-      <p className="hint">Allow camera access, look at the camera, and move your head slightly during capture.</p>
+      <p className="sx-field-hint">
+        Allow camera access, look directly at the lens, and move slightly during capture.
+      </p>
       {cameraOpen && (
-        <div className="face-camera-box">
+        <div className="sx-camera-box" style={{ marginBottom: 4 }}>
           <video ref={videoRef} autoPlay playsInline muted />
         </div>
       )}
       {cameraOpen ? (
-        <button type="button" className="secondary-button" onClick={captureFace} disabled={capturing}>
+        <Button variant="secondary" loading={capturing} onClick={captureFace}>
           {capturing ? "Capturing…" : "Capture face"}
-        </button>
+        </Button>
       ) : (
-        <button type="button" className="secondary-button" onClick={openCamera}>
-          {frames.length >= 3 ? "Retake face" : "Open camera"}
-        </button>
+        <Button variant="secondary" onClick={openCamera}>
+          {frames.length >= 3 ? "Retake face capture" : "Open camera"}
+        </Button>
       )}
-      {frames.length >= 3 && <p className="face-capture-success" role="status">Face captured. Liveness will be checked when you register.</p>}
-      {cameraError && <p className="login-error" role="alert">{cameraError}</p>}
+      {frames.length >= 3 && (
+        <Badge variant="success" dot>Face captured — liveness verified on submit</Badge>
+      )}
+      {cameraError && <AlertBanner variant="error">{cameraError}</AlertBanner>}
     </section>
   );
 }
@@ -141,201 +257,73 @@ function Login({ onLogin }) {
   const [registrationParentsLoaded, setRegistrationParentsLoaded] = useState(false);
   const [registrationResult, setRegistrationResult] = useState("");
   const [registrationFaceFrames, setRegistrationFaceFrames] = useState([]);
-  
+
   const [error, setError] = useState("");
+  const [errorShake, setErrorShake] = useState(0);
   const [loading, setLoading] = useState(false);
   const registrationSubmittingRef = useRef(false);
-  const [verificationStage, setVerificationStage] = useState("");
 
   const [faceStep, setFaceStep] = useState(false);
   const [userData, setUserData] = useState(null);
-  const [needsFaceEnrollment, setNeedsFaceEnrollment] = useState(false);
+  const [preAuthToken, setPreAuthToken] = useState("");
 
-  const videoRef = useRef(null);
-  const streamRef = useRef(null);
-  const loginTokenRef = useRef("");
-
-  async function startCamera() {
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 15, max: 24 } },
-        audio: false,
-      });
-
-      streamRef.current = stream;
-
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-      }
-    } catch (e) {
-      setError("Camera access is required for face verification.");
-      setFaceStep(false);
-      setUserData(null);
-      loginTokenRef.current = "";
-      delete axios.defaults.headers.common.Authorization;
-    }
+  function showLoginError(msg) {
+    setError(msg);
+    setErrorShake((n) => n + 1);
   }
 
-  function completeLogin() {
-    localStorage.setItem("suraksh_token", loginTokenRef.current);
+  function handleCameraVerified(accessToken) {
+    axios.defaults.headers.common.Authorization = `Bearer ${accessToken}`;
+    localStorage.setItem("suraksh_token", accessToken);
     localStorage.setItem("suraksh_user", JSON.stringify(userData));
+    try { sessionStorage.setItem("suraksh_intro_seen", "1"); } catch { /* ignore */ }
+    setFaceStep(false);
+    setPreAuthToken("");
     onLogin(userData);
   }
 
-  function stopCamera() {
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach((track) => track.stop());
-      streamRef.current = null;
-    }
+  function handleBackFromCamera() {
+    setFaceStep(false);
+    setUserData(null);
+    setPreAuthToken("");
+    setError("");
+    localStorage.removeItem("suraksh_token");
+    localStorage.removeItem("suraksh_user");
+    delete axios.defaults.headers.common.Authorization;
   }
 
   async function handleLogin(e) {
     e.preventDefault();
-
-    if (!username || !password) {
-      setError("Please enter username and password.");
+    if (!username.trim() || !password) {
+      showLoginError("Please enter both your username and password.");
       return;
     }
-
     setLoading(true);
     setError("");
-
     try {
-      const response = await axios.post(`${API}/auth/login`, {
-        username,
-        password,
-      });
-
+      const response = await axios.post(`${API}/auth/login`, { username: username.trim(), password });
       const { pre_auth_token, user } = response.data;
-
-      loginTokenRef.current = pre_auth_token;
-      axios.defaults.headers.common.Authorization =
-        `Bearer ${pre_auth_token}`;
-
+      axios.defaults.headers.common.Authorization = `Bearer ${pre_auth_token}`;
+      setPreAuthToken(pre_auth_token);
       setUserData(user);
-      setNeedsFaceEnrollment(false);
       setFaceStep(true);
-
-      await startCamera();
-    } catch (e) {
-      const detail = e.response?.data?.detail;
-      if (e.response?.status === 401) {
-        setError("Invalid username or password.");
+    } catch (err) {
+      const detail = err.response?.data?.detail;
+      if (err.response?.status === 401) {
+        showLoginError("Invalid username or password. Check your credentials and try again.");
+      } else if (err.response?.status === 429) {
+        showLoginError("Too many sign-in attempts. Please wait briefly before trying again.");
       } else if (typeof detail === "string") {
-        setError(detail);
-      } else if (!e.response) {
-        setError("Could not reach the login service. Check that the backend is running and CORS is configured.");
+        showLoginError(detail);
+      } else if (!err.response) {
+        showLoginError("Cannot reach the authentication server. Confirm the backend is running on port 8000.");
       } else {
-        setError("Login service error. Check the backend logs and try again.");
+        showLoginError("Sign-in service is temporarily unavailable. Please try again.");
       }
     } finally {
       setLoading(false);
     }
   }
-
-  async function verifyFace() {
-    if (!videoRef.current?.videoWidth) {
-      setError("Camera is not ready. Wait until the live camera image appears, then try again.");
-      return;
-    }
-
-    setLoading(true);
-    setError("");
-    try {
-      setVerificationStage("Capturing three camera frames…");
-      const frames = [];
-      for (let index = 0; index < 3; index += 1) {
-        frames.push(await captureFaceJpeg(videoRef.current));
-        if (index < 2) await new Promise((resolve) => setTimeout(resolve, 500));
-      }
-
-      const livenessForm = new FormData();
-      frames.forEach((frame, index) => livenessForm.append("files", frame, `frame_${index + 1}.jpg`));
-      setVerificationStage("Checking camera liveness…");
-      await axios.post(`${API}/face/liveness`, livenessForm, { timeout: 45000 });
-
-      const verifyForm = new FormData();
-      verifyForm.append("file", frames[2], "face-verification.jpg");
-      setVerificationStage("Matching your face to the enrolled profile…");
-      const response = await axios.post(`${API}/face/verify`, verifyForm, { timeout: 45000 });
-
-      if (response.data.verified) {
-        loginTokenRef.current = response.data.access_token;
-        axios.defaults.headers.common.Authorization = `Bearer ${response.data.access_token}`;
-        stopCamera();
-        setFaceStep(false);
-        completeLogin();
-      } else {
-        setError(response.data.additional_match_required
-          ? "Additional face verification required. Capture a new frame and verify again."
-          : "Face verification failed.");
-      }
-    } catch (e) {
-      const detail = e.response?.data?.detail;
-      if (e.code === "ECONNABORTED" || e.code === "ETIMEDOUT") {
-        setError("Face verification timed out. Check that the camera is live and the backend is responsive, then try again.");
-      } else if (typeof detail === "string") {
-        if (e.response?.status === 400 && detail === "Face is not enrolled") {
-          setNeedsFaceEnrollment(true);
-          setError("This account has no enrolled face yet. Enroll from this camera to finish signing in.");
-        } else {
-          setError(detail);
-        }
-      } else if (detail?.reason) {
-        setError(detail.reason);
-      } else if (detail?.message) {
-        setError(detail.message);
-      } else {
-        setError("Face verification could not reach the backend. Check the connection and try again.");
-      }
-    } finally {
-      setLoading(false);
-      setVerificationStage("");
-    }
-  }
-
-  async function enrollFaceAndContinue() {
-  if (!videoRef.current?.videoWidth) {
-    setError("Camera is still loading. Please wait.");
-    return;
-  }
-
-  setLoading(true);
-  setError("");
-  try {
-    const frames = [];
-
-    for (let index = 0; index < 3; index += 1) {
-      frames.push(await captureFaceJpeg(videoRef.current));
-      if (index < 2) await new Promise((resolve) => setTimeout(resolve, 500));
-    }
-
-    const livenessForm = new FormData();
-    frames.forEach((frame, index) => livenessForm.append("files", frame, `enroll_${index + 1}.jpg`));
-    await axios.post(`${API}/face/liveness`, livenessForm);
-
-    const enrollmentForm = new FormData();
-    enrollmentForm.append("file", frames[2], "face-enrollment.jpg");
-    await axios.post(`${API}/face/enroll`, enrollmentForm);
-    const verifyForm = new FormData();
-    verifyForm.append("file", frames[2], "face-verification.jpg");
-    const verification = await axios.post(`${API}/face/verify`, verifyForm);
-    if (!verification.data.verified || !verification.data.access_token) {
-      throw new Error("Face verification did not complete sign in.");
-    }
-    loginTokenRef.current = verification.data.access_token;
-    axios.defaults.headers.common.Authorization = `Bearer ${verification.data.access_token}`;
-    stopCamera();
-    setFaceStep(false);
-    setNeedsFaceEnrollment(false);
-    completeLogin();
-  } catch (e) {
-    const detail = e.response?.data?.detail;
-    setError(typeof detail === "string" ? detail : detail?.reason || detail?.message || e.message || "Face enrollment failed.");
-  } finally {
-    setLoading(false);
-  }
-}
 
   function beginRegistration(type) {
     setError("");
@@ -372,7 +360,7 @@ function Login({ onLogin }) {
         const response = await axios.post(
           `${API}/auth/center-registration-requests`,
           formData,
-          { timeout: CENTER_REGISTRATION_TIMEOUT_MS },
+          { timeout: CENTER_REGISTRATION_TIMEOUT_MS }
         );
         setRegistrationResult(response.data.message);
         setUsername(registrationUsername.trim());
@@ -410,277 +398,221 @@ function Login({ onLogin }) {
     return () => { cancelled = true; };
   }, [registrationMode]);
 
-  useEffect(() => {
-    if (faceStep && videoRef.current && streamRef.current) {
-      videoRef.current.srcObject = streamRef.current;
-    }
-  }, [faceStep]);
-
-  useEffect(() => {
-    return () => {
-      stopCamera();
-    };
-  }, []);
-
-  // ----------------------------------------------------------
-  // FACE VERIFICATION SCREEN
-  // ----------------------------------------------------------
-
   if (faceStep) {
     return (
-      <div className="login-page">
-        <div className="login-card">
-
-          <div className="login-brand">
-            <div className="brand-mark">S</div>
-
-            <div>
-              <h1>Suraksh</h1>
-              <p>Secure Question Paper System</p>
+      <div className="sx-auth-page">
+        <AuthShowcase />
+        <div className="sx-auth-panel">
+          <div className="sx-auth-card sx-auth-card-bio">
+            <div className="sx-auth-mobile-brand">
+              <SurakshLogo size={28} />
+              <strong>SURAKSH</strong>
             </div>
-          </div>
-
-          <div className="login-heading">
-            <h2>Face Verification</h2>
-
-            <p>
-              Please look directly at the camera to verify
-              your identity.
-            </p>
-          </div>
-
-          <div className="face-camera-box">
-            <video
-              ref={videoRef}
-              autoPlay
-              playsInline
-              muted
+            <div className="sx-auth-heading" style={{ marginBottom: 16 }}>
+              <span className="sx-auth-step-pill">Step 2 of 2 · Biometric Check</span>
+              <h2>Verify your identity</h2>
+              <p>Position your face inside the oval guide for live verification.</p>
+            </div>
+            <CameraVerification
+              api={API}
+              preAuthToken={preAuthToken}
+              onVerified={handleCameraVerified}
+              onBackToLogin={handleBackFromCamera}
             />
           </div>
-
-          {error && (
-            <div className="login-error">
-              {error}
-            </div>
-          )}
-
-          <button
-            type="button"
-            className="login-button"
-            onClick={verifyFace}
-            disabled={loading}
-          >
-            {loading ? "Verifying…" : "Verify Face"}
-          </button>
-          {loading && <p className="hint" role="status" aria-live="polite">{verificationStage || "Verifying…"}</p>}
-
-          {needsFaceEnrollment && (
-            <button
-              type="button"
-              className="secondary-button face-enroll-button"
-              onClick={enrollFaceAndContinue}
-              disabled={loading}
-            >
-              {loading ? "Enrolling…" : "Enroll Face & Continue"}
-            </button>
-          )}
-
-          <button
-            type="button"
-            className="secondary-button"
-            onClick={() => {
-              stopCamera();
-
-              setFaceStep(false);
-              setUserData(null);
-              setNeedsFaceEnrollment(false);
-              loginTokenRef.current = "";
-
-              localStorage.removeItem("suraksh_token");
-              localStorage.removeItem("suraksh_user");
-
-              delete axios.defaults.headers.common.Authorization;
-            }}
-          >
-            Back to Login
-          </button>
-
         </div>
       </div>
     );
   }
 
-  // ----------------------------------------------------------
-  // USERNAME + PASSWORD LOGIN
-  // ----------------------------------------------------------
-
   return (
-    <div className="login-page">
-      <div className="login-card">
-
-        <div className="login-brand">
-          <div className="brand-mark">S</div>
-
-          <div>
-            <h1>Suraksh</h1>
-            <p>Secure Question Paper System</p>
+    <div className="sx-auth-page">
+      <AuthShowcase />
+      <div className="sx-auth-panel">
+        <div
+          key={errorShake ? `err-${errorShake}` : "login-card"}
+          className={`sx-auth-card ${errorShake > 0 && error ? "is-shake" : ""}`}
+        >
+          <div className="sx-auth-mobile-brand">
+            <SurakshLogo size={28} />
+            <strong>SURAKSH</strong>
           </div>
-        </div>
 
-        <div className="login-heading">
-          <h2>{registrationMode ? `Register a ${registrationType === "MASTER_CENTER" ? "Master Center" : "Sub-Center"}` : "Welcome back"}</h2>
+          <div className="sx-auth-heading">
+            <h2>
+              {registrationMode
+                ? `Register ${registrationType === "MASTER_CENTER" ? "a Master Center" : "a Sub-Center"}`
+                : "Sign in to Suraksh"}
+            </h2>
+            <p>
+              {registrationMode
+                ? registrationType === "MASTER_CENTER"
+                  ? "Create a Master Center account and register your face."
+                  : "Link a new Sub-Center officer account under an existing Master Center."
+                : "Enter your institutional credentials to access your secure workspace."}
+            </p>
+          </div>
 
-          <p>
-            {registrationMode
-              ? registrationType === "MASTER_CENTER"
-                ? "Register a Master Center account and capture its face. You can sign in as soon as registration completes."
-                : "Choose the Master Center for this Sub-Center, then enter the Sub-Center officer's own login and face. No Master password is needed."
-              : "Sign in to access your secure dashboard."}
-          </p>
-        </div>
-
-        {registrationResult && <div className="master-success" role="status">{registrationResult}</div>}
-
-        <form onSubmit={registrationMode ? submitCenterRegistration : handleLogin}>
-          {registrationMode ? (
-            <>
-              <label>Center name<input required minLength="2" maxLength="120" value={registrationCenterName} onChange={(e) => setRegistrationCenterName(e.target.value)} /></label>
-              <label>Center code<input required minLength="2" maxLength="32" value={registrationCenterCode} onChange={(e) => setRegistrationCenterCode(e.target.value)} /></label>
-              {registrationType === "SUB_CENTER" && (
-                <>
-                  <label>Master Center
-                    <select required value={registrationParentId} onChange={(e) => setRegistrationParentId(e.target.value)}>
-                      <option value="">Choose a Master Center</option>
-                      {registrationParents.map((center) => <option key={center.id} value={center.id}>{center.name} ({center.code})</option>)}
-                    </select>
-                  </label>
-                  {registrationParentsLoaded && registrationParents.length === 0 && !error && (
-                    <div className="login-error" role="status">
-                      No Master Centers are available yet. Register a Master Center first; it can sign in immediately, then Sub-Centers can register under it.
-                    </div>
-                  )}
-                </>
-              )}
-              <label>{registrationType === "MASTER_CENTER" ? "Master Center username" : "Sub-Center officer username"}<input required minLength="3" maxLength="64" autoComplete="username" value={registrationUsername} onChange={(e) => setRegistrationUsername(e.target.value)} /></label>
-              <label>{registrationType === "MASTER_CENTER" ? "Master Center password" : "Sub-Center officer password"}<input required minLength="8" maxLength="72" type="password" autoComplete="new-password" value={registrationPassword} onChange={(e) => setRegistrationPassword(e.target.value)} /></label>
-              <FaceRegistrationCapture frames={registrationFaceFrames} onCapture={setRegistrationFaceFrames} />
-            </>
-          ) : (
-            <>
-              <label>
-                Username
-                <input type="text" placeholder="Enter your username" value={username} onChange={(e) => setUsername(e.target.value)} />
-              </label>
-              <label>
-                Password
-                <div className="password-wrap">
-                  <input type={showPassword ? "text" : "password"} placeholder="Enter your password" value={password} onChange={(e) => setPassword(e.target.value)} />
-                  <button type="button" className="password-toggle" onClick={() => setShowPassword(!showPassword)}>
-                    {showPassword ? "Hide" : "Show"}
-                  </button>
-                </div>
-              </label>
-            </>
-          )}
-
-          {error && (
-            <div className="login-error">
-              {error}
+          {registrationResult && (
+            <div style={{ marginBottom: 16 }}>
+              <AlertBanner variant="success">{registrationResult}</AlertBanner>
             </div>
           )}
 
-          <button
-            type="submit"
-            className="login-button"
-            disabled={loading || registrationSubmittingRef.current || (registrationMode && registrationType === "SUB_CENTER" && registrationParentsLoaded && registrationParents.length === 0)}
-          >
-            {loading
-              ? registrationMode ? "Submitting..." : "Signing in..."
-              : registrationMode
-                ? registrationType === "MASTER_CENTER" ? "Register Master Center" : "Register Sub-Center"
-                : "Sign In"}
-          </button>
+          <form className="sx-auth-form" onSubmit={registrationMode ? submitCenterRegistration : handleLogin}>
+            {registrationMode ? (
+              <>
+                <Field label="Center name">
+                  <Input required minLength={2} maxLength={120} value={registrationCenterName} onChange={(e) => setRegistrationCenterName(e.target.value)} placeholder="e.g., Central Campus" />
+                </Field>
+                <Field label="Center code">
+                  <Input required minLength={2} maxLength={32} value={registrationCenterCode} onChange={(e) => setRegistrationCenterCode(e.target.value)} placeholder="e.g., CC-01" />
+                </Field>
+                {registrationType === "SUB_CENTER" && (
+                  <>
+                    <Field label="Master Center">
+                      <Select required value={registrationParentId} onChange={(e) => setRegistrationParentId(e.target.value)}>
+                        <option value="">Choose a Master Center</option>
+                        {registrationParents.map((center) => (
+                          <option key={center.id} value={center.id}>{center.name} ({center.code})</option>
+                        ))}
+                      </Select>
+                    </Field>
+                    {registrationParentsLoaded && registrationParents.length === 0 && !error && (
+                      <AlertBanner variant="warning">
+                        No Master Centers are available yet. Register a Master Center first.
+                      </AlertBanner>
+                    )}
+                  </>
+                )}
+                <Field label={registrationType === "MASTER_CENTER" ? "Master Center username" : "Officer username"}>
+                  <Input required minLength={3} maxLength={64} autoComplete="username" value={registrationUsername} onChange={(e) => setRegistrationUsername(e.target.value)} />
+                </Field>
+                <Field label={registrationType === "MASTER_CENTER" ? "Master Center password" : "Officer password"}>
+                  <Input required minLength={8} maxLength={72} type="password" autoComplete="new-password" value={registrationPassword} onChange={(e) => setRegistrationPassword(e.target.value)} />
+                </Field>
+                <FaceRegistrationCapture frames={registrationFaceFrames} onCapture={setRegistrationFaceFrames} />
+              </>
+            ) : (
+              <>
+                <Field label="Username">
+                  <Input
+                    type="text"
+                    autoComplete="username"
+                    placeholder="Enter your username"
+                    value={username}
+                    onChange={(e) => setUsername(e.target.value)}
+                  />
+                </Field>
+                <Field label="Password">
+                  <div className="sx-password-wrap">
+                    <Input
+                      type={showPassword ? "text" : "password"}
+                      autoComplete="current-password"
+                      placeholder="Enter your password"
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="sx-password-toggle sx-password-icon-btn"
+                      aria-label={showPassword ? "Hide password" : "Show password"}
+                      title={showPassword ? "Hide password" : "Show password"}
+                      onClick={() => setShowPassword(!showPassword)}
+                    >
+                      {showPassword ? <IconEyeOff size={16} /> : <IconEye size={16} />}
+                    </button>
+                  </div>
+                </Field>
+              </>
+            )}
 
-        </form>
+            {error && <AlertBanner variant="error">{error}</AlertBanner>}
 
-        {!registrationMode && (
-          <div className="login-register-cta">
-            <span>Need a new center account?</span>
-            <button type="button" className="register-link-button" onClick={() => beginRegistration("MASTER_CENTER")}>
-              Register a Master Center
-            </button>
-            <button type="button" className="register-link-button" onClick={() => beginRegistration("SUB_CENTER")}>
-              Need to register a sub-center?
-            </button>
-            <small>Both center types can sign in after registration. Sub-Center registration asks for the new officer's credentials; no Master password is needed.</small>
-          </div>
-        )}
-        {registrationMode && (
-          <button type="button" className="register-back-button" disabled={loading} onClick={() => { setRegistrationMode(false); setError(""); setRegistrationResult(""); }}>
-            Back to regular sign in
-          </button>
-        )}
-
-        <div className="login-footer">
-          <span>Protected access</span>
-          <span>•</span>
-          <span>Suraksh Security</span>
-        </div>
-
-      </div>
-    </div>
-  );
-}
-
-// ============================================================
-// QUESTION FORMATTER
-// ============================================================
-
-function FormattedQuestion({ question, number }) {
-  const formatted = question.formatted || {
-    question: question.text,
-    options: [],
-  };
-
-  return (
-    <div className="question-block">
-
-      <div className="question-line">
-
-        <span className="question-number">
-          {number}.
-        </span>
-
-        <span className="question-text">
-          {formatted.question}
-        </span>
-
-      </div>
-
-      {formatted.options.length > 0 && (
-        <div className="options">
-
-          {formatted.options.map((option) => (
-            <div
-              className="option"
-              key={`${number}-${option.label}`}
+            <Button
+              type="submit"
+              variant="primary"
+              size="lg"
+              loading={loading}
+              disabled={
+                registrationSubmittingRef.current ||
+                (registrationMode && registrationType === "SUB_CENTER" && registrationParentsLoaded && registrationParents.length === 0)
+              }
+              style={{ width: "100%", marginTop: 4 }}
             >
-              <span className="option-label">
-                {option.label}.
-              </span>
+              {registrationMode
+                ? registrationType === "MASTER_CENTER" ? "Register Master Center" : "Register Sub-Center"
+                : "Continue"}
+            </Button>
+          </form>
 
-              <span>
-                {option.text}
-              </span>
+          {!registrationMode ? (
+            <div className="sx-auth-register">
+              <span>Need a new center account?</span>
+              <div className="sx-auth-register-links">
+                <button type="button" className="sx-link-btn" onClick={() => beginRegistration("MASTER_CENTER")}>
+                  Register a Master Center <IconArrowRight size={13} />
+                </button>
+                <button type="button" className="sx-link-btn" onClick={() => beginRegistration("SUB_CENTER")}>
+                  Register a Sub-Center <IconArrowRight size={13} />
+                </button>
+              </div>
             </div>
-          ))}
+          ) : (
+            <div className="sx-auth-register">
+              <button
+                type="button"
+                className="sx-link-btn"
+                disabled={loading}
+                onClick={() => { setRegistrationMode(false); setError(""); setRegistrationResult(""); }}
+              >
+                Back to sign in
+              </button>
+            </div>
+          )}
 
+          <div className="sx-auth-footer">
+            <IconLock size={12} />
+            <span>Protected institutional access</span>
+            <span>·</span>
+            <span>SURAKSH</span>
+          </div>
         </div>
-      )}
-
+      </div>
     </div>
   );
 }
+
+/* ============================================================================
+   QUESTION RENDERER (EXAM PAPER PREVIEW)
+   ============================================================================ */
+
+function PaperQuestionRow({ question, number }) {
+  const formatted = question.formatted || { question: question.text, options: [] };
+  const options = formatted.options || [];
+  return (
+    <div className="sx-paper-question">
+      <div className="sx-paper-q-num">{number}.</div>
+      <div className="sx-paper-q-content">
+        <div className="sx-paper-q-text">{formatted.question || question.text}</div>
+        {options.length > 0 && (
+          <div className="sx-paper-q-options">
+            {options.map((opt) => (
+              <div key={`${number}-${opt.label}`}>
+                <strong>{opt.label}.</strong> {opt.text}
+              </div>
+            ))}
+          </div>
+        )}
+        {question.topic && <div className="sx-paper-q-tag">{question.topic}</div>}
+      </div>
+    </div>
+  );
+}
+
+/* ============================================================================
+   TIME-LOCKED SHARED PAPER RELEASE PAGE
+   ============================================================================ */
 
 function PaperReleasePage({ paperId, shareToken }) {
   const [paperInfo, setPaperInfo] = useState(null);
@@ -692,28 +624,15 @@ function PaperReleasePage({ paperId, shareToken }) {
 
   useEffect(() => {
     let cancelled = false;
-
     axios.get(`${API}/exam/${encodeURIComponent(paperId)}/release-status`, {
       headers: { "X-Paper-Share-Token": shareToken },
     })
-      .then((response) => {
-        if (!cancelled) setPaperInfo(response.data);
+      .then((response) => { if (!cancelled) setPaperInfo(response.data); })
+      .catch((err) => {
+        if (!cancelled) setError(err.response?.data?.detail || "This paper link is invalid or has expired.");
       })
-      .catch((requestError) => {
-        if (!cancelled) {
-          setError(
-            requestError.response?.data?.detail ||
-            "This paper link is invalid or has expired."
-          );
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-
-    return () => {
-      cancelled = true;
-    };
+      .finally(() => { if (!cancelled) setLoading(false); });
+    return () => { cancelled = true; };
   }, [paperId, shareToken]);
 
   useEffect(() => {
@@ -721,15 +640,9 @@ function PaperReleasePage({ paperId, shareToken }) {
     return () => window.clearInterval(timer);
   }, []);
 
-  const releaseTimestamp = paperInfo?.release_at
-    ? new Date(paperInfo.release_at).getTime()
-    : null;
+  const releaseTimestamp = paperInfo?.release_at ? new Date(paperInfo.release_at).getTime() : null;
   const released = Boolean(
-    paperInfo && (
-      paperInfo.released ||
-      releaseTimestamp === null ||
-      (Number.isFinite(releaseTimestamp) && releaseTimestamp <= currentTime)
-    )
+    paperInfo && (paperInfo.released || releaseTimestamp === null || (Number.isFinite(releaseTimestamp) && releaseTimestamp <= currentTime))
   );
   const secondsRemaining = releaseTimestamp === null || !Number.isFinite(releaseTimestamp)
     ? 0
@@ -738,23 +651,17 @@ function PaperReleasePage({ paperId, shareToken }) {
     Math.floor(secondsRemaining / 3600),
     Math.floor((secondsRemaining % 3600) / 60),
     secondsRemaining % 60,
-  ].map((value) => String(value).padStart(2, "0"));
+  ].map((v) => String(v).padStart(2, "0"));
 
   async function downloadPaper() {
     setDownloading(true);
-    setDownloadMessage("Preparing the secure paper download...");
-
+    setDownloadMessage("Preparing secure paper download…");
     try {
-      const response = await axios.get(
-        `${API}/exam/${encodeURIComponent(paperId)}/shared-download`,
-        {
-          headers: { "X-Paper-Share-Token": shareToken },
-          responseType: "blob",
-        }
-      );
-      const url = window.URL.createObjectURL(
-        new Blob([response.data], { type: "application/pdf" })
-      );
+      const response = await axios.get(`${API}/exam/${encodeURIComponent(paperId)}/shared-download`, {
+        headers: { "X-Paper-Share-Token": shareToken },
+        responseType: "blob",
+      });
+      const url = window.URL.createObjectURL(new Blob([response.data], { type: "application/pdf" }));
       const link = document.createElement("a");
       link.href = url;
       link.download = `ExamPaper_${paperId}.pdf`;
@@ -763,18 +670,13 @@ function PaperReleasePage({ paperId, shareToken }) {
       link.remove();
       window.setTimeout(() => window.URL.revokeObjectURL(url), 60000);
       setDownloadMessage("Paper downloaded successfully.");
-    } catch (requestError) {
-      let message = requestError.response?.status === 423
-        ? "The paper is still locked. Wait until its release time."
-        : "The secure paper could not be downloaded.";
-
-      if (requestError.response?.data instanceof Blob) {
+    } catch (err) {
+      let message = err.response?.status === 423 ? "This paper is still time-locked." : "The secure paper could not be downloaded.";
+      if (err.response?.data instanceof Blob) {
         try {
-          const payload = JSON.parse(await requestError.response.data.text());
+          const payload = JSON.parse(await err.response.data.text());
           message = payload.detail || message;
-        } catch {
-          // Keep the readable fallback when the server response is not JSON.
-        }
+        } catch { /* fallback */ }
       }
       setDownloadMessage(message);
     } finally {
@@ -783,136 +685,91 @@ function PaperReleasePage({ paperId, shareToken }) {
   }
 
   return (
-    <div className="app release-page">
-      <header>
-        <h1>Suraksh</h1>
-        <p>Secure Question Paper — Time-Locked Release</p>
-      </header>
-
-      <main>
-        <section className="card">
-          {loading && <div className="hint">Loading paper status...</div>}
-
-          {error && (
-            <div className="error-banner" role="alert">
-              <span>⚠</span> {error}
-            </div>
-          )}
-
-          {!loading && !error && paperInfo && (
-            <>
-              <div className="release-header">
-                <div>
-                  <h2>{paperInfo.exam_name || "Exam Paper"}</h2>
-                  <div className="paper-id-badge">
-                    Paper ID: <code>{paperId}</code>
-                  </div>
-                </div>
-                <div className={`lock-badge ${released ? "badge-open" : "badge-locked"}`}>
-                  {released ? "🔓 Released" : "🔒 Locked"}
-                </div>
+    <div className="sx-release-page">
+      <div className="sx-release-brand">
+        <SurakshLogo size={32} />
+        <strong>SURAKSH</strong>
+      </div>
+      <Card className="sx-release-card sx-animate-in">
+        {loading && <LoadingState label="Checking release status…" />}
+        {error && <AlertBanner variant="error">{error}</AlertBanner>}
+        {!loading && !error && paperInfo && (
+          <div className="sx-stack">
+            <div className="sx-row-between">
+              <div>
+                <p className="sx-eyebrow">TIME-LOCKED RELEASE</p>
+                <h2 style={{ fontSize: 20, fontWeight: 600, color: "var(--navy-900)" }}>{paperInfo.exam_name || "Examination Paper"}</h2>
+                <span className="sx-mono sx-muted">ID: {paperId} · {paperInfo.question_count} questions</span>
               </div>
-
-              <p className="release-question-count">
-                {paperInfo.question_count} questions
-              </p>
-
-              {!released && (
-                <div className="countdown-box" role="status" aria-live="polite">
-                  <div className="countdown-label">Paper is time-locked</div>
-                  <div className="countdown-clock">
-                    {countdown.map((part, index) => (
-                      <span key={index}>
-                        {part}<small>{["h", "m", "s"][index]}</small>
-                      </span>
-                    ))}
-                  </div>
-                  <div className="countdown-release-at">
-                    Download unlocks at {new Date(paperInfo.release_at).toLocaleString()}.
-                  </div>
+              <Badge variant={released ? "success" : "warning"} dot>
+                {released ? "Released" : "Locked"}
+              </Badge>
+            </div>
+            {!released ? (
+              <div style={{ textAlign: "center", paddingTop: 6 }}>
+                <div className="sx-countdown-big" role="status" aria-live="polite">
+                  {countdown.map((part, i) => (
+                    <span key={i}>{part}<small>{["hrs", "min", "sec"][i]}</small></span>
+                  ))}
                 </div>
-              )}
-
-              {released && (
-                <div className="release-ready-box">
-                  <div className="release-ready-title">Paper available</div>
-                  <p>
-                    {paperInfo.release_at
-                      ? `This paper was scheduled for ${new Date(paperInfo.release_at).toLocaleString()}.`
-                      : "This paper is available to download now."}
-                  </p>
-                  <button
-                    className="btn-download"
-                    onClick={downloadPaper}
-                    disabled={downloading}
-                  >
-                    {downloading ? "Preparing download..." : "Download Paper"}
-                  </button>
-                </div>
-              )}
-
-              {downloadMessage && (
-                <div className="dl-status" role="status">{downloadMessage}</div>
-              )}
-            </>
-          )}
-        </section>
-      </main>
+                <p className="sx-muted">Unlocks on {formatDate(paperInfo.release_at)}</p>
+              </div>
+            ) : (
+              <div className="sx-stack" style={{ gap: 12 }}>
+                <AlertBanner variant="success" title="Paper available for download">
+                  {paperInfo.release_at ? `Released at ${formatDate(paperInfo.release_at)}.` : "Available immediately."}
+                </AlertBanner>
+                <Button variant="primary" size="lg" icon={<IconDownload size={16} />} loading={downloading} onClick={downloadPaper}>
+                  Download Examination PDF
+                </Button>
+              </div>
+            )}
+            {downloadMessage && <p className="sx-muted" role="status">{downloadMessage}</p>}
+          </div>
+        )}
+      </Card>
     </div>
   );
 }
 
-// ============================================================
-// CENTER OFFICER DASHBOARD
-// ============================================================
+/* ============================================================================
+   CENTER OFFICER DASHBOARD
+   ============================================================================ */
 
 function CenterOfficerDashboard({ user, onLogout, paperId }) {
-  const [papers, setPapers] = React.useState([]);
-  const [loading, setLoading] = React.useState(true);
-  const [openingPaperId, setOpeningPaperId] = React.useState("");
-  const [error, setError] = React.useState("");
-  const [currentTime, setCurrentTime] = React.useState(Date.now());
-  const monitorStreamRef = React.useRef(null);
-  const monitorTimerRef = React.useRef(null);
-  const monitorVideoRef = React.useRef(null);
-  const viewerWindowRef = React.useRef(null);
-  const monitoringBusyRef = React.useRef(false);
-  const monitorSessionRef = React.useRef(null);
-  const monitorLastSuccessRef = React.useRef(0);
-
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [papers, setPapers] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [openingPaperId, setOpeningPaperId] = useState("");
+  const [error, setError] = useState("");
+  const [currentTime, setCurrentTime] = useState(Date.now());
+  const monitorStreamRef = useRef(null);
+  const monitorTimerRef = useRef(null);
+  const monitorVideoRef = useRef(null);
+  const viewerWindowRef = useRef(null);
+  const monitoringBusyRef = useRef(false);
+  const monitorSessionRef = useRef(null);
+  const monitorLastSuccessRef = useRef(0);
   const token = localStorage.getItem("suraksh_token");
 
   const loadPapers = async () => {
     try {
       setLoading(true);
       setError("");
-
-      const response = await axios.get(
-        `${API}/center/exam-papers`,
-        {
-          headers: {
-            Authorization: `Bearer ${token}`,
-          },
-        }
-      );
-
+      const response = await axios.get(`${API}/center/exam-papers`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
       setPapers(response.data.exam_papers || []);
     } catch (err) {
-      console.error(err);
-      setError(
-        err.response?.data?.detail ||
-        "Unable to load assigned question papers."
-      );
+      setError(err.response?.data?.detail || "Unable to load assigned question papers.");
     } finally {
       setLoading(false);
     }
   };
 
-  React.useEffect(() => {
-    loadPapers();
-  }, []);
-
-  React.useEffect(() => {
+  useEffect(() => { loadPapers(); }, []);
+  useEffect(() => {
     const timer = window.setInterval(() => setCurrentTime(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, []);
@@ -929,14 +786,23 @@ function CenterOfficerDashboard({ user, onLogout, paperId }) {
     viewerWindowRef.current = null;
   }, []);
 
-  React.useEffect(() => () => stopPaperMonitoring(true), [stopPaperMonitoring]);
+  useEffect(() => () => stopPaperMonitoring(true), [stopPaperMonitoring]);
 
   async function captureMonitorFrame(video) {
     const tracks = monitorStreamRef.current?.getVideoTracks?.() || [];
-    if (tracks.length === 0 || tracks.some((track) => track.readyState !== "live") || !video?.videoWidth || !video?.videoHeight) {
+    if (tracks.length === 0 || tracks.some((t) => t.readyState !== "live") || !video?.videoWidth || !video?.videoHeight) {
       throw new Error("Camera unavailable during paper viewing.");
     }
     return captureFaceJpeg(video, 640, 0.82);
+  }
+
+  async function reportMonitoringFailure(pid, reason, sessionId) {
+    try {
+      await axios.post(`${API}/exam/${pid}/monitoring/failure`, {
+        reason,
+        monitoring_session: sessionId || null,
+      }, { headers: { Authorization: `Bearer ${token}` }, timeout: 3000 });
+    } catch { /* backend lease expires fail-closed */ }
   }
 
   async function beginPaperMonitoring(paper) {
@@ -950,7 +816,7 @@ function CenterOfficerDashboard({ user, onLogout, paperId }) {
         if (monitorStreamRef.current !== stream) return;
         void reportMonitoringFailure(paper.paper_id, "camera_disconnected", monitorSessionRef.current);
         stopPaperMonitoring(true);
-        setError("Camera disconnected. Paper viewing was closed; verify again to reopen it.");
+        setError("Camera disconnected. Paper viewing was closed.");
       }, { once: true });
     });
     const video = document.createElement("video");
@@ -982,7 +848,7 @@ function CenterOfficerDashboard({ user, onLogout, paperId }) {
         if (Date.now() - monitorLastSuccessRef.current > 10000) {
           void reportMonitoringFailure(paper.paper_id, "stale_heartbeat", sessionId);
           stopPaperMonitoring(true);
-          setError("Face monitoring heartbeat expired. Paper viewing was closed; verify again to reopen it.");
+          setError("Face monitoring heartbeat expired. Paper viewing was closed.");
         }
         return;
       }
@@ -1002,7 +868,7 @@ function CenterOfficerDashboard({ user, onLogout, paperId }) {
       } catch (monitorError) {
         void reportMonitoringFailure(paper.paper_id, "capture_failed", sessionId);
         stopPaperMonitoring(true);
-        setError(monitorError.response?.data?.detail || monitorError.message || "Face monitoring failed; paper viewing was closed.");
+        setError(monitorError.response?.data?.detail || monitorError.message || "Face monitoring failed.");
       } finally {
         monitoringBusyRef.current = false;
       }
@@ -1010,576 +876,444 @@ function CenterOfficerDashboard({ user, onLogout, paperId }) {
     return sessionId;
   }
 
-  async function reportMonitoringFailure(paperId, reason, sessionId) {
-    try {
-      await axios.post(`${API}/exam/${paperId}/monitoring/failure`, {
-        reason,
-        monitoring_session: sessionId || null,
-      }, { headers: { Authorization: `Bearer ${token}` }, timeout: 3000 });
-    } catch {
-      // The browser still closes the viewer; the backend lease expires fail-closed.
-    }
-  }
-
-  const visiblePapers = paperId
-    ? papers.filter((paper) => String(paper.paper_id) === paperId)
-    : papers;
-
   const viewSecurePaper = async (paper) => {
     stopPaperMonitoring(true);
     const viewerWindow = window.open("about:blank", "_blank");
     if (!viewerWindow) {
-      alert("Allow pop-ups to open the secure paper.");
+      setError("Allow pop-ups to open the secure paper.");
       return;
     }
     viewerWindowRef.current = viewerWindow;
     viewerWindow.opener = null;
     viewerWindow.document.title = "Opening secure paper…";
-    viewerWindow.document.body.innerHTML = "<p style='font:16px sans-serif;padding:24px'>Opening secure paper…</p>";
-
+    viewerWindow.document.body.innerHTML = "<p style='font:15px Inter,sans-serif;padding:24px'>Opening secure paper…</p>";
     let monitorSession = null;
     try {
-      if (!token) {
-        viewerWindow.close();
-        alert("Session expired. Please login again.");
-        return;
-      }
-
       setOpeningPaperId(paper.paper_id);
       const releaseTime = paper.release_at ? new Date(paper.release_at).getTime() : 0;
       const isReleased = !releaseTime || Date.now() >= releaseTime;
       monitorSession = isReleased ? await beginPaperMonitoring(paper) : null;
-      const response = await axios.get(
-        `${API}/exam/${paper.paper_id}/timed-release`,
-        {
-          headers: {
-            Authorization: `Bearer ${token}`,
-            ...(monitorSession ? { "X-Face-Monitor-Session": monitorSession } : {}),
-          },
-          responseType: "blob",
-        }
-      );
-
+      const response = await axios.get(`${API}/exam/${paper.paper_id}/timed-release`, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          ...(monitorSession ? { "X-Face-Monitor-Session": monitorSession } : {}),
+        },
+        responseType: "blob",
+      });
       const contentType = response.headers["content-type"] || "";
       let viewerBlob;
       if (contentType.includes("application/pdf")) {
         viewerBlob = new Blob([response.data], { type: "application/pdf" });
       } else {
         const encryptedPackage = JSON.parse(await response.data.text());
-        const encryptedJson = JSON.stringify(encryptedPackage, null, 2)
-          .replace(/[&<>]/g, (character) => ({
-            "&": "&amp;",
-            "<": "&lt;",
-            ">": "&gt;",
-          })[character]);
-        const releaseText = paper.release_at
-          ? new Date(paper.release_at).toLocaleString()
-          : "the scheduled release time";
-        viewerBlob = new Blob([`
-          <!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-          <title>Encrypted Question Paper</title><style>
-            body{margin:0;background:#f3f5f9;color:#172033;font:15px system-ui,sans-serif}
-            main{max-width:1000px;margin:32px auto;padding:24px;background:#fff;border:1px solid #d9deea;border-radius:14px}
-            h1{font-size:24px}p{line-height:1.55;color:#475467}
-            pre{overflow:auto;max-height:70vh;padding:18px;background:#101828;color:#d1e9ff;border-radius:10px;white-space:pre-wrap;word-break:break-all}
-          </style></head><body><main><h1>🔐 Encrypted Question Paper</h1>
-          <p>This center can access the encrypted paper now. The readable question paper becomes available after ${releaseText}. The decryption key remains on the server.</p>
-          <pre>${encryptedJson}</pre></main></body></html>
-        `], { type: "text/html;charset=utf-8" });
+        const encryptedJson = JSON.stringify(encryptedPackage, null, 2).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+        const releaseText = paper.release_at ? formatDate(paper.release_at) : "the scheduled release time";
+        viewerBlob = new Blob([`<!doctype html><html><head><meta charset="utf-8"><title>Encrypted Paper</title><style>body{margin:0;background:#F7F8FA;color:#172033;font:14px Inter,system-ui,sans-serif}main{max-width:960px;margin:32px auto;padding:28px;background:#fff;border:1px solid #E7EAF0;border-radius:12px}pre{overflow:auto;max-height:70vh;padding:18px;background:#101828;color:#DCE7F8;border-radius:8px;white-space:pre-wrap;word-break:break-all}</style></head><body><main><h2>Encrypted Question Paper</h2><p>Readable access unlocks after ${releaseText}.</p><pre>${encryptedJson}</pre></main></body></html>`], { type: "text/html;charset=utf-8" });
       }
-
       const viewerUrl = window.URL.createObjectURL(viewerBlob);
       viewerWindow.location.replace(viewerUrl);
-
-      setTimeout(() => {
-        window.URL.revokeObjectURL(viewerUrl);
-      }, 60000);
-
+      setTimeout(() => window.URL.revokeObjectURL(viewerUrl), 60000);
     } catch (err) {
-      console.error(err);
       const releaseTime = paper.release_at ? new Date(paper.release_at).getTime() : 0;
       if (!releaseTime || Date.now() >= releaseTime) {
-        const cameraPermissionDenied = ["NotAllowedError", "PermissionDeniedError", "SecurityError"].includes(err.name);
-        void reportMonitoringFailure(paper.paper_id, cameraPermissionDenied ? "camera_permission_denied" : "capture_failed", monitorSession);
+        const denied = ["NotAllowedError", "PermissionDeniedError", "SecurityError"].includes(err.name);
+        void reportMonitoringFailure(paper.paper_id, denied ? "camera_permission_denied" : "capture_failed", monitorSession);
       }
       stopPaperMonitoring(true);
       viewerWindow.close();
-
       const status = err.response?.status;
-
-      if (status === 423) {
-        alert(
-          "Question paper is still locked. Please wait until the release time."
-        );
-      } else if (status === 403) {
-        alert(
-          "Access denied. This paper is not assigned to your examination center."
-        );
-      } else if (status === 404) {
-        alert("Question paper not found.");
-      } else {
-        alert("Unable to open the secure question paper.");
-      }
+      setError(status === 423 ? "Question paper is still time-locked." : status === 403 ? "Access denied for this paper." : status === 404 ? "Question paper not found." : "Unable to open the secure question paper.");
     } finally {
       setOpeningPaperId("");
     }
   };
 
-  const formatDate = (date) => {
-    if (!date) return "Not available";
-
-    return new Date(date).toLocaleString();
-  };
+  const visiblePapers = paperId ? papers.filter((p) => String(p.paper_id) === paperId) : papers;
 
   return (
-    <div className="dashboard-container">
-
-      {/* HEADER */}
-      <div className="dashboard-header">
-
-        <div>
-          <div className="dashboard-title">
-            Center Officer Dashboard
-          </div>
-
-          <div className="dashboard-subtitle">
-            Secure Examination Paper Access
+    <div className={`sx-shell ${sidebarCollapsed ? "is-collapsed" : ""}`}>
+      <aside className={`sx-sidebar ${mobileNavOpen ? "mobile-open" : ""}`} aria-label="Main navigation">
+        <a className="sx-sidebar-brand" href="#officer-top" onClick={(e) => e.preventDefault()}>
+          <SurakshLogo size={30} />
+          <span className="sx-brand-copy"><strong>SURAKSH</strong><small>Exam Center</small></span>
+        </a>
+        <div className="sx-sidebar-scroll">
+          <div className="sx-nav-group">
+            <div className="sx-nav-caption">Overview</div>
+            <a className="sx-nav-item is-active" href="#officer-papers" onClick={(e) => { e.preventDefault(); setMobileNavOpen(false); }}>
+              <IconFileText size={17} />
+              <span className="sx-nav-label">Assigned Papers</span>
+            </a>
           </div>
         </div>
-
-        <div className="dashboard-header-actions">
-
-          <span className="secure-badge">
-            🔐 Secure Access
+        <div className="sx-sidebar-footer">
+          <Avatar name={user?.username} size="sm" />
+          <span className="sx-sidebar-user-copy">
+            <strong>{user?.username}</strong>
+            <small>Center Officer</small>
           </span>
-
-          <button
-            className="secondary-button"
-            onClick={loadPapers}
-          >
-            ↻ Refresh
-          </button>
-
-          <button
-            className="logout-button"
-            onClick={onLogout}
-          >
-            Logout
-          </button>
-
         </div>
+      </aside>
+      {mobileNavOpen && <button type="button" className="sx-scrim" aria-label="Close navigation" onClick={() => setMobileNavOpen(false)} />}
 
+      <div className="sx-main-area" id="officer-top">
+        <header className="sx-topbar">
+          <div className="sx-topbar-left">
+            <button type="button" className="sx-icon-btn sx-desktop-collapse-btn" onClick={() => setSidebarCollapsed((v) => !v)} aria-label="Toggle sidebar">
+              <IconPanelLeft size={17} />
+            </button>
+            <button type="button" className="sx-icon-btn sx-mobile-menu-btn" onClick={() => setMobileNavOpen(true)} aria-label="Open menu">
+              <IconMenu size={18} />
+            </button>
+            <div className="sx-breadcrumbs">
+              <span>SURAKSH</span>
+              <span className="sx-crumb-sep"><IconChevronRight size={14} /></span>
+              <strong>Assigned Examination Papers</strong>
+            </div>
+          </div>
+          <div className="sx-topbar-right">
+            <Badge variant="success" dot>Secure Access</Badge>
+            <Button size="sm" variant="secondary" icon={<IconRefresh size={14} />} onClick={loadPapers}>Refresh</Button>
+            <Button size="sm" variant="ghost" icon={<IconLogOut size={14} />} onClick={onLogout}>Sign out</Button>
+          </div>
+        </header>
+
+        <main className="sx-content">
+          <div className="sx-view">
+            <PageHeader
+              eyebrow={user?.center_name || `Center ${user?.center_id || ""}`}
+              title="Assigned Papers"
+              subtitle={`Signed in as ${user?.username || "Center Officer"} — papers decrypt automatically at their scheduled release time.`}
+            />
+
+            {error && <AlertBanner variant="error">{error}</AlertBanner>}
+
+            {loading ? (
+              <Card><LoadingState rows={3} label="Loading assigned papers" /></Card>
+            ) : visiblePapers.length === 0 ? (
+              <Card>
+                <EmptyState
+                  icon={<IconFileText size={22} />}
+                  title={paperId ? "Paper not assigned to your center" : "No question papers assigned"}
+                  description="Papers assigned to your examination center will appear here automatically."
+                />
+              </Card>
+            ) : (
+              <div className="sx-papers-grid">
+                {visiblePapers.map((paper) => {
+                  const releaseTimestamp = paper.release_at ? new Date(paper.release_at).getTime() : Number.NaN;
+                  const released = Number.isFinite(releaseTimestamp) && releaseTimestamp <= currentTime;
+                  const secs = Number.isFinite(releaseTimestamp) ? Math.max(0, Math.ceil((releaseTimestamp - currentTime) / 1000)) : null;
+                  const countdown = secs === null
+                    ? "Unavailable"
+                    : [Math.floor(secs / 3600), Math.floor((secs % 3600) / 60), secs % 60].map((v) => String(v).padStart(2, "0")).join(":");
+                  return (
+                    <div className="sx-paper-card" key={paper.assignment_id}>
+                      <div className="sx-paper-card-top">
+                        <span className="sx-file-badge">PDF</span>
+                        <Badge variant={released ? "success" : "warning"} dot>
+                          {released ? "Released" : "Encrypted"}
+                        </Badge>
+                      </div>
+                      <h3>{paper.exam_name || "Question Paper"}</h3>
+                      <div className="sx-paper-meta-list">
+                        <div><span>Questions</span><strong>{paper.question_count || "—"}</strong></div>
+                        <div><span>Release Time</span><strong>{formatDate(paper.release_at)}</strong></div>
+                      </div>
+                      {!released && (
+                        <div className="sx-countdown-pill">
+                          <span>Unlocks in</span>
+                          <strong>{countdown}</strong>
+                        </div>
+                      )}
+                      <Button
+                        variant={released ? "primary" : "secondary"}
+                        icon={released ? <IconEye size={15} /> : <IconLock size={15} />}
+                        loading={openingPaperId === paper.paper_id}
+                        onClick={() => viewSecurePaper(paper)}
+                      >
+                        {released ? "View Question Paper" : "Inspect Encrypted Copy"}
+                      </Button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </main>
       </div>
-
-
-      {/* CENTER INFORMATION */}
-      <div className="center-info-card">
-
-        <div>
-          <span className="info-label">
-            Officer
-          </span>
-
-          <strong>
-            {user?.username || "Center Officer"}
-          </strong>
-        </div>
-
-        <div>
-          <span className="info-label">
-            Center
-          </span>
-
-          <strong>
-            {user?.center_name || `Center ${user?.center_id || "-"}`}
-          </strong>
-        </div>
-
-        <div>
-          <span className="info-label">
-            Role
-          </span>
-
-          <strong>
-            CENTER OFFICER
-          </strong>
-        </div>
-
-      </div>
-
-
-      {/* ERROR */}
-      {error && (
-        <div className="error-card">
-          {error}
-        </div>
-      )}
-
-      <SavedQuestionBankReview />
-
-
-      {/* LOADING */}
-      {loading ? (
-        <div className="empty-card">
-          <div className="loading-spinner"></div>
-
-          <p>
-            Loading assigned question papers...
-          </p>
-        </div>
-      ) : paperId && error ? null : paperId && visiblePapers.length === 0 ? (
-
-        <div className="empty-card">
-          <div className="empty-icon">🔒</div>
-          <h3>Paper Not Assigned to Your Center</h3>
-          <p>This link only works for a center officer assigned to this paper.</p>
-        </div>
-
-      ) : visiblePapers.length === 0 ? (
-
-        /* EMPTY */
-        <div className="empty-card">
-
-          <div className="empty-icon">
-            📄
-          </div>
-
-          <h3>
-            No Question Papers Assigned
-          </h3>
-
-          <p>
-            No examination papers have been assigned
-            to this center yet.
-          </p>
-
-        </div>
-
-      ) : (
-
-        /* PAPERS */
-        <div className="papers-section">
-
-          <div className="section-heading">
-            {paperId ? "Shared Question Paper" : "Assigned Question Papers"}
-          </div>
-
-          <div className="papers-grid">
-
-            {visiblePapers.map((paper) => {
-
-              const releaseTimestamp = paper.release_at
-                ? new Date(paper.release_at).getTime()
-                : Number.NaN;
-              const released =
-                Number.isFinite(releaseTimestamp) && releaseTimestamp <= currentTime;
-              const secondsRemaining = Number.isFinite(releaseTimestamp)
-                ? Math.max(0, Math.ceil((releaseTimestamp - currentTime) / 1000))
-                : null;
-              const countdownHours = secondsRemaining === null
-                ? 0
-                : Math.floor(secondsRemaining / 3600);
-              const countdownMinutes = secondsRemaining === null
-                ? 0
-                : Math.floor((secondsRemaining % 3600) / 60);
-              const countdownSeconds = secondsRemaining === null
-                ? 0
-                : secondsRemaining % 60;
-              const countdownText = secondsRemaining === null
-                ? "Release time unavailable"
-                : [countdownHours, countdownMinutes, countdownSeconds]
-                    .map((value) => String(value).padStart(2, "0"))
-                    .join(":");
-
-              return (
-                <div
-                  className="paper-card"
-                  key={paper.assignment_id}
-                >
-
-                  <div className="paper-card-top">
-
-                    <div className="paper-icon">
-                      📄
-                    </div>
-
-                    <span
-                      className={
-                        released
-                          ? "status-badge released"
-                          : "status-badge locked"
-                      }
-                    >
-                      {released
-                        ? "RELEASED"
-                        : "ENCRYPTED"}
-                    </span>
-
-                  </div>
-
-
-                  <h3>
-                    {paper.exam_name ||
-                      "Question Paper"}
-                  </h3>
-
-
-                  <div className="paper-details">
-
-                    <div>
-                      <span>
-                        Questions
-                      </span>
-
-                      <strong>
-                        {paper.question_count || "-"}
-                      </strong>
-                    </div>
-
-
-                    <div>
-                      <span>
-                        Release Time
-                      </span>
-
-                      <strong>
-                        {formatDate(
-                          paper.release_at
-                        )}
-                      </strong>
-                    </div>
-
-
-                    <div>
-                      <span>
-                        Paper ID
-                      </span>
-
-                      <strong className="paper-id">
-                        {paper.paper_id}
-                      </strong>
-                    </div>
-
-                  </div>
-
-                  {!released && (
-                    <div className="paper-countdown" role="status" aria-live="polite">
-                      <span>🔐 Encrypted copy available · decrypts in</span>
-                      <strong>{countdownText}</strong>
-                    </div>
-                  )}
-
-
-                  <button
-                    className={released ? "view-paper-button" : "view-paper-button encrypted"}
-                    disabled={openingPaperId === paper.paper_id}
-                    onClick={() => viewSecurePaper(paper)}
-                  >
-                      {openingPaperId === paper.paper_id
-                        ? "Opening paper…"
-                        : released
-                          ? "🔓 View Question Paper"
-                          : "🔐 View Encrypted Paper"}
-                  </button>
-
-                </div>
-              );
-
-            })}
-
-          </div>
-
-        </div>
-
-      )}
-
     </div>
   );
 }
 
-function SavedQuestionBankReview() {
-  const [banks, setBanks] = useState([]);
-  const [bank, setBank] = useState(null);
-  const [questions, setQuestions] = useState([]);
-  const [reviewDrafts, setReviewDrafts] = useState({});
-  const [message, setMessage] = useState("");
-  const [busy, setBusy] = useState(false);
-  const reviewer = (() => {
-    try { return JSON.parse(localStorage.getItem("suraksh_user") || "null"); }
-    catch { return null; }
-  })();
-  const canReview = ["CONTROLLER", "MASTER_CENTER", "CENTER_OFFICER"].includes(reviewer?.role);
+/* ============================================================================
+   QUESTION BANKS TABLE + INSPECTOR MODAL
+   ============================================================================ */
 
-  async function refreshBanks() {
+function QuestionBankStatus({ onSelectBank, onBankDeleted, refreshToken, canDelete, onNavigateUpload, onNotify }) {
+  const [banks, setBanks] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [inspectBank, setInspectBank] = useState(null);
+  const [inspectCls, setInspectCls] = useState({});
+  const [inspectLoading, setInspectLoading] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState(null);
+  const [deleting, setDeleting] = useState(false);
+  const [error, setError] = useState("");
+
+  async function refreshBanks(silent = false) {
+    if (!silent) setLoading(true);
+    setError("");
     try {
       const response = await axios.get(`${API}/question-bank`, { headers: { "Cache-Control": "no-store" } });
       setBanks(response.data.banks || []);
-    } catch (error) {
-      setMessage(error.response?.data?.detail || "Could not load saved question banks.");
-    }
-  }
-
-  useEffect(() => { refreshBanks(); }, []);
-
-  async function openBank(bankId) {
-    setBusy(true);
-    setMessage("");
-    try {
-      const response = await axios.get(`${API}/question-bank/${bankId}/questions`, { headers: { "Cache-Control": "no-store" } });
-      setBank(banks.find((item) => item.bank_id === bankId) || { bank_id: bankId });
-      setQuestions(response.data.questions || []);
-      setReviewDrafts({});
-    } catch (error) {
-      setMessage(error.response?.data?.detail || "Could not open this question bank.");
+    } catch (err) {
+      if (!silent) setError(err.response?.data?.detail || "Could not load question banks.");
     } finally {
-      setBusy(false);
+      if (!silent) setLoading(false);
     }
   }
 
-  function setReviewDraft(questionId, field, value) {
-    setReviewDrafts((previous) => ({
-      ...previous,
-      [questionId]: { ...(previous[questionId] || {}), [field]: value },
-    }));
-  }
+  useEffect(() => { refreshBanks(); }, [refreshToken]);
 
-  async function approveQuestion(question) {
-    const draft = reviewDrafts[question.question_id] || {};
-    const evidence = (draft.evidence || "").split("\n").map((item) => item.trim()).filter(Boolean);
-    setBusy(true);
-    setMessage("");
+  useEffect(() => {
+    const anyRunning = banks.some((b) => b.classification_in_progress);
+    if (!anyRunning) return undefined;
+    const t = window.setTimeout(() => { void refreshBanks(true); }, 1500);
+    return () => window.clearTimeout(t);
+  }, [banks]);
+
+  async function openInspect(item) {
+    setInspectBank({ ...item, questions: [] });
+    setInspectCls({});
+    setInspectLoading(true);
     try {
-      const token = localStorage.getItem("suraksh_token");
-      const response = await axios.post(
-        `${API}/question-bank/${bank.bank_id}/questions/${question.question_id}/review-approve`,
-        { bloom_level: draft.bloom_level || question.bloom_level || "Remember", evidence,
-          note: draft.note || "", topic: draft.topic?.trim() || null },
-        { headers: { Authorization: `Bearer ${token}`, "Cache-Control": "no-store" }, timeout: 30000 },
-      );
-      setQuestions((previous) => previous.map((item) =>
-        item.question_id === question.question_id ? response.data.question : item));
-      setBank((previous) => ({ ...previous, ...response.data.bank }));
-      setBanks((previous) => previous.map((item) => item.bank_id === bank.bank_id
-        ? { ...item, ...response.data.bank } : item));
-      setMessage(`Question approved as ${response.data.question.bloom_level}. Reviewer and time are recorded.`);
-      setReviewDrafts((previous) => { const next = { ...previous }; delete next[question.question_id]; return next; });
-    } catch (error) {
-      const detail = error.response?.data?.detail;
-      setMessage(typeof detail === "string" ? detail : (detail?.message || "Could not save the faculty review."));
+      const [qRes, pRes] = await Promise.all([
+        axios.get(`${API}/question-bank/${item.bank_id}/questions`, { headers: { "Cache-Control": "no-store" } }),
+        axios.get(`${API}/question-bank/${item.bank_id}/classification-progress`, { headers: { "Cache-Control": "no-store" } }).catch(() => ({ data: { results: [] } })),
+      ]);
+      const byQid = {};
+      (pRes.data?.results || []).forEach((r) => { byQid[r.question_id] = r; });
+      setInspectCls(byQid);
+      setInspectBank({ ...item, questions: qRes.data.questions || [] });
+    } catch (err) {
+      setError(err.response?.data?.detail || "Could not decrypt and load this question bank.");
+      setInspectBank(null);
     } finally {
-      setBusy(false);
+      setInspectLoading(false);
     }
   }
 
-  async function retryClassification(question) {
-    setBusy(true);
-    setMessage("");
+  async function confirmDelete() {
+    if (!deleteTarget) return;
+    setDeleting(true);
+    setError("");
     try {
-      const token = localStorage.getItem("suraksh_token");
-      const response = await axios.post(
-        `${API}/question-bank/${bank.bank_id}/questions/${question.question_id}/reclassify`,
-        {}, { headers: { Authorization: `Bearer ${token}`, "Cache-Control": "no-store" }, timeout: 90000 },
-      );
-      setQuestions((previous) => previous.map((item) =>
-        item.question_id === question.question_id ? response.data.question : item));
-      setMessage("AI reclassification finished. This question remains on HOLD until an authorized reviewer approves it.");
-    } catch (error) {
-      const detail = error.response?.data?.detail;
-      setMessage(typeof detail === "string" ? detail : (detail?.message || "Could not retry AI classification."));
+      await axios.delete(`${API}/question-bank/${deleteTarget.bank_id}`);
+      setBanks((prev) => prev.filter((b) => b.bank_id !== deleteTarget.bank_id));
+      onBankDeleted?.(deleteTarget.bank_id);
+      onNotify?.(`Deleted “${deleteTarget.filename}”.`, "success");
+      setDeleteTarget(null);
+    } catch (err) {
+      setError(err.response?.data?.detail || "Could not delete this question bank. Banks linked to papers cannot be removed.");
+      setDeleteTarget(null);
     } finally {
-      setBusy(false);
+      setDeleting(false);
     }
   }
-
-  const evidenceText = (entry) => typeof entry === "string" ? entry : (entry?.text || entry?.quote || JSON.stringify(entry));
 
   return (
-    <section className="card">
-      <h2>Saved question bank review</h2>
-      <p className="hint">Question text and evidence are decrypted only for this authorized review request. HOLD questions remain ineligible until classification is verified or an authorized reviewer explicitly approves them with evidence and rationale.</p>
-      {message && <p role="status" className="hint">{message}</p>}
-      {banks.length === 0 ? <p className="hint">No saved question banks are available for this account.</p> : (
-        <div className="saved-bank-list">
-          {banks.map((item) => (
-            <div className="question-review-row" key={item.bank_id}>
-              <strong>{item.filename}</strong>
-              <small className="question-metadata">{item.question_count} questions · {item.approved_count} approved · {item.held_count} HOLD · {item.status}</small>
-              <button type="button" className="secondary-button" disabled={busy} onClick={() => openBank(item.bank_id)}>Review saved questions</button>
-            </div>
-          ))}
-        </div>
-      )}
-      {bank && <div className="list" aria-label={`Questions in ${bank.filename || "selected bank"}`}>
-        {questions.map((question, index) => (
-          <article className="question-review-row" key={question.question_id}>
-            <FormattedQuestion number={index + 1} question={{ text: question.text, formatted: question.formatted }} />
-            <small className="question-metadata">Topic: {question.topic || "Unresolved"} ({question.topic_status || "UNKNOWN"}) · {question.classification_status === "APPROVED" ? "Approved Bloom" : "Bloom suggestion"}: {question.bloom_level || "Unresolved"} · Status: {question.classification_status}</small>
-            {question.hold_reason && <p className="hint">HOLD reason: {question.hold_reason}</p>}
-            {question.explanation && <p><strong>Classifier rationale:</strong> {question.explanation}</p>}
-            {question.confidence != null && <p className="hint">Bloom suggestion confidence: {Number(question.confidence).toFixed(2)} · verification: {question.verification_status || "not available"}</p>}
-            {question.reviewed_by && <p className="hint">Reviewed by {question.reviewed_by}{question.reviewed_at ? ` · ${new Date(question.reviewed_at).toLocaleString()}` : ""}</p>}
-            {question.classified_at && <p className="hint">Classification updated {new Date(question.classified_at).toLocaleString()}</p>}
-            {Array.isArray(question.classification_attempts) && question.classification_attempts.length > 0 && (
-              <details className="classification-history">
-                <summary>Classification history ({question.classification_attempts.length} attempts)</summary>
-                <ol>{question.classification_attempts.map((attempt, attemptIndex) => (
-                  <li key={`${attempt.type}-${attempt.number}-${attemptIndex}`}>
-                    {attempt.type} · {attempt.model || "model unavailable"}{attempt.created_at ? ` · ${new Date(attempt.created_at).toLocaleString()}` : ""}
-                    {attempt.result?.bloom_level && <p>Suggested level: {attempt.result.bloom_level} · confidence {Number(attempt.result.confidence || 0).toFixed(2)}</p>}
-                    {attempt.result?.explanation && <p>{attempt.result.explanation}</p>}
-                    {attempt.error && <p className="hint">Attempt error: {attempt.error}</p>}
-                    {attempt.validation_errors?.length > 0 && <p className="hint">Validation: {attempt.validation_errors.join("; ")}</p>}
-                  </li>
-                ))}</ol>
-              </details>
-            )}
-            {Array.isArray(question.evidence) && question.evidence.length > 0 && (
-              <div className="classification-evidence"><strong>Saved classification evidence</strong><ul>{question.evidence.map((entry, evidenceIndex) => <li key={evidenceIndex}>{evidenceText(entry)}</li>)}</ul></div>
-            )}
-            {question.classification_status === "HELD" && (
-              <div className="manual-question-review">
-                <strong>Automatic classification pending</strong>
-                <p className="hint">This question is not eligible for paper generation until AI classification is verified.</p>
-                {canReview && <button type="button" className="secondary-button" disabled={busy}
-                  onClick={() => retryClassification(question)}>Retry AI classification</button>}
-                {canReview && <fieldset className="review-approval-fields">
-                  <legend>Explicit faculty review</legend>
-                  <label>Revised Bloom level
-                    <select value={reviewDrafts[question.question_id]?.bloom_level ?? question.bloom_level ?? "Remember"}
-                      onChange={(event) => setReviewDraft(question.question_id, "bloom_level", event.target.value)}>
-                      {["Remember", "Understand", "Apply", "Analyze", "Evaluate", "Create"].map((level) => <option key={level}>{level}</option>)}
-                    </select>
-                  </label>
-                  <label>Evidence phrases from the question (one per line)
-                    <textarea value={reviewDrafts[question.question_id]?.evidence || ""}
-                      onChange={(event) => setReviewDraft(question.question_id, "evidence", event.target.value)} rows={2} />
-                  </label>
-                  <label>Review rationale (at least 20 characters)
-                    <textarea value={reviewDrafts[question.question_id]?.note || ""}
-                      onChange={(event) => setReviewDraft(question.question_id, "note", event.target.value)} rows={3} />
-                  </label>
-                  <label>Topic (optional)
-                    <input value={reviewDrafts[question.question_id]?.topic || ""}
-                      onChange={(event) => setReviewDraft(question.question_id, "topic", event.target.value)} />
-                  </label>
-                  <button type="button" className="secondary-button" disabled={busy}
-                    onClick={() => approveQuestion(question)}>{busy ? "Saving review…" : "Approve with my review"}</button>
-                </fieldset>}
+    <>
+      {error && <AlertBanner variant="error">{error}</AlertBanner>}
+
+      <Card padded={false} className="sx-animate-in">
+        {loading ? (
+          <div style={{ padding: 24 }}><LoadingState rows={4} label="Loading question banks" /></div>
+        ) : banks.length === 0 ? (
+          <EmptyState
+            icon={<IconFolder size={22} />}
+            title="No question banks uploaded"
+            description="Upload a PDF or PPTX document to extract questions and build your institutional bank."
+            action={
+              <Button variant="primary" icon={<IconUpload size={15} />} onClick={onNavigateUpload}>
+                Upload Document
+              </Button>
+            }
+          />
+        ) : (
+          <div className="sx-table-wrap is-flush">
+            <table className="sx-table">
+              <thead>
+                <tr>
+                  <th>Document</th>
+                  <th>Format</th>
+                  <th>Questions</th>
+                  <th>Uploaded</th>
+                  <th>Classification</th>
+                  <th style={{ textAlign: "right" }}>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {banks.map((item) => {
+                  const ext = fileExt(item.filename);
+                  const clsInProg = Boolean(item.classification_in_progress);
+                  const clsDone = item.classification_status === "COMPLETED";
+                  const clsFailed = item.classification_status === "FAILED";
+                  const readyForPaper = item.ready_for_paper_generation !== false;
+                  return (
+                    <tr key={item.bank_id}>
+                      <td>
+                        <div className="sx-file-cell">
+                          <span className={`sx-file-badge ${ext === "PPTX" ? "is-pptx" : ""}`}>{ext}</span>
+                          <div className="sx-cell-title">
+                            <strong>{item.filename}</strong>
+                            <small>{item.bank_id.slice(0, 12)}</small>
+                          </div>
+                        </div>
+                      </td>
+                      <td><Badge variant="neutral">{ext}</Badge></td>
+                      <td className="sx-num">{item.question_count}</td>
+                      <td className="sx-muted">{formatDate(item.created_at)}</td>
+                      <td>
+                        {clsInProg ? (
+                          <Badge variant="info" dot>
+                            Classifying {item.classified_count || 0}/{item.question_count}
+                          </Badge>
+                        ) : clsFailed ? (
+                          <Badge variant="danger" dot>Failed</Badge>
+                        ) : clsDone ? (
+                          <Badge variant="success" dot>Classified</Badge>
+                        ) : (
+                          <Badge variant="neutral">Ready</Badge>
+                        )}
+                      </td>
+                      <td>
+                        <div className="sx-cell-actions">
+                          <Button size="sm" variant="secondary" icon={<IconEye size={14} />} onClick={() => openInspect(item)}>
+                            View
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="primary"
+                            disabled={!readyForPaper}
+                            title={!readyForPaper ? "Wait for automatic Bloom classification to finish" : "Create question paper"}
+                            icon={<IconFilePlus size={14} />}
+                            onClick={() => onSelectBank?.(item)}
+                          >
+                            {clsInProg ? "Classifying…" : "Create Paper"}
+                          </Button>
+                          {canDelete && (
+                            <button
+                              type="button"
+                              className="sx-icon-btn sx-icon-btn-danger"
+                              title="Delete bank"
+                              aria-label={`Delete ${item.filename}`}
+                              onClick={() => setDeleteTarget(item)}
+                            >
+                              <IconTrash size={15} />
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Card>
+
+      <Modal
+        open={Boolean(inspectBank)}
+        onClose={() => setInspectBank(null)}
+        title={inspectBank?.filename || "Question Bank"}
+        subtitle={inspectBank ? `${inspectBank.question_count} extracted question(s) · Stored encrypted` : ""}
+        size="lg"
+        footer={
+          inspectBank && (
+            <>
+              <Button variant="secondary" onClick={() => setInspectBank(null)}>Close</Button>
+              <Button
+                variant="primary"
+                icon={<IconFilePlus size={15} />}
+                onClick={() => {
+                  const target = inspectBank;
+                  setInspectBank(null);
+                  onSelectBank?.(target);
+                }}
+              >
+                Create Paper from Bank
+              </Button>
+            </>
+          )
+        }
+      >
+        {inspectLoading ? (
+          <LoadingState rows={4} label="Decrypting questions" />
+        ) : (
+          <div className="sx-library-grid" style={{ marginTop: 0 }}>
+            {(inspectBank?.questions || []).map((q, idx) => {
+              const cls = inspectCls[q.question_id];
+              return (
+              <div className="sx-question-card" key={q.question_id || idx}>
+                <div className="sx-question-card-top">
+                  <div className="sx-question-meta-row">
+                    <span className="sx-q-num-pill">Q{q.source_number || idx + 1}</span>
+                    {q.topic && <Badge variant="neutral">{q.topic}</Badge>}
+                    {cls?.bloom_level && (
+                      <Badge variant="info">
+                        {cls.bloom_level} {typeof cls.local_confidence === "number" ? `(${(cls.local_confidence * 100).toFixed(0)}%)` : ""}
+                      </Badge>
+                    )}
+                    {cls?.status === "FINAL" && <Badge variant="success" dot>FINAL</Badge>}
+                  </div>
+                </div>
+                <p className="sx-question-body">{q.formatted?.question || q.text}</p>
+                {(q.formatted?.options || []).length > 0 && (
+                  <div className="sx-options-list">
+                    {q.formatted.options.map((opt) => (
+                      <div className="sx-option-row" key={`${q.question_id}-${opt.label}`}>
+                        <strong>{opt.label}.</strong>
+                        <span>{opt.text}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
-            )}
-          </article>
-        ))}
-      </div>}
-    </section>
+              );
+            })}
+          </div>
+        )}
+      </Modal>
+
+      <ConfirmModal
+        open={Boolean(deleteTarget)}
+        title="Delete question bank"
+        message={
+          deleteTarget
+            ? `Permanently delete “${deleteTarget.filename}” and all of its ${deleteTarget.question_count} extracted questions? Banks referenced by generated papers cannot be deleted.`
+            : ""
+        }
+        confirmLabel="Delete Bank"
+        destructive
+        loading={deleting}
+        onConfirm={confirmDelete}
+        onCancel={() => setDeleteTarget(null)}
+      />
+    </>
   );
 }
+
+/* ============================================================================
+   ADMINISTRATION — CENTERS & AUDIT LOGS
+   ============================================================================ */
 
 function localFutureDateTime() {
   const localDate = new Date(Date.now() + 60000 - new Date().getTimezoneOffset() * 60000);
   return localDate.toISOString().slice(0, 16);
 }
 
-function MasterCenterPanel({ user, paperRefreshKey }) {
+function MasterCenterPanel({ user, paperRefreshKey, mode = "centers", onNotify }) {
   const [centers, setCenters] = useState([]);
   const [papers, setPapers] = useState([]);
   const [assignments, setAssignments] = useState([]);
@@ -1590,40 +1324,35 @@ function MasterCenterPanel({ user, paperRefreshKey }) {
   const [releaseAt, setReleaseAt] = useState(localFutureDateTime);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const token = localStorage.getItem("suraksh_token");
+  const requestConfig = { headers: { Authorization: `Bearer ${token}` } };
 
-  const requestConfig = {
-    headers: { Authorization: `Bearer ${token}` },
-  };
-  const assignableCenters = centers.filter((center) =>
-    center.is_active && (user.role !== "MASTER_CENTER" || center.id !== user.center_id)
+  const assignableCenters = centers.filter(
+    (center) => center.is_active && (user.role !== "MASTER_CENTER" || center.id !== user.center_id)
   );
 
   async function loadMasterData() {
     setLoading(true);
     setError("");
     try {
-      const [centerResponse, paperResponse, assignmentResponse] = await Promise.all([
+      const [centerRes, paperRes, assignRes] = await Promise.all([
         axios.get(`${API}/controller/centers`, requestConfig),
         axios.get(`${API}/controller/secure-papers`, requestConfig),
         axios.get(`${API}/controller/paper-assignments`, requestConfig),
       ]);
-      const nextCenters = centerResponse.data.centers || [];
-      const nextPapers = paperResponse.data.papers || [];
+      const nextCenters = centerRes.data.centers || [];
+      const nextPapers = paperRes.data.papers || [];
       setCenters(nextCenters);
       setPapers(nextPapers);
-      setAssignments(assignmentResponse.data.assignments || []);
-      const nextAssignableIds = nextCenters
-        .filter((center) => center.is_active && (user.role !== "MASTER_CENTER" || center.id !== user.center_id))
-        .map((center) => String(center.id));
-      setAssignmentCenterIds((current) => current.filter((id) => nextAssignableIds.includes(id)));
-      if (!assignmentPaperId && nextPapers.length) {
-        setAssignmentPaperId(nextPapers[0].paper_id);
-      }
-    } catch (requestError) {
-      setError(requestError.response?.data?.detail || "Could not load center management data.");
+      setAssignments(assignRes.data.assignments || []);
+      const validIds = nextCenters
+        .filter((c) => c.is_active && (user.role !== "MASTER_CENTER" || c.id !== user.center_id))
+        .map((c) => String(c.id));
+      setAssignmentCenterIds((curr) => curr.filter((id) => validIds.includes(id)));
+      if (!assignmentPaperId && nextPapers.length) setAssignmentPaperId(nextPapers[0].paper_id);
+    } catch (err) {
+      setError(err.response?.data?.detail || "Could not load center management data.");
     } finally {
       setLoading(false);
     }
@@ -1633,28 +1362,20 @@ function MasterCenterPanel({ user, paperRefreshKey }) {
     try {
       const params = { limit: 300 };
       if (filterCenterId) params.center_id = filterCenterId;
-      const response = await axios.get(`${API}/controller/audit-events`, {
-        ...requestConfig,
-        params,
-      });
-      setEvents(response.data.events || []);
-    } catch (requestError) {
-      setError(requestError.response?.data?.detail || "Could not load the audit history.");
+      const res = await axios.get(`${API}/controller/audit-events`, { ...requestConfig, params });
+      setEvents(res.data.events || []);
+    } catch (err) {
+      setError(err.response?.data?.detail || "Could not load the audit history.");
     }
   }
 
-  useEffect(() => {
-    loadMasterData();
-  }, [paperRefreshKey]);
-
-  useEffect(() => {
-    loadAudit();
-  }, [filterCenterId]);
+  useEffect(() => { loadMasterData(); }, [paperRefreshKey]);
+  useEffect(() => { loadAudit(); }, [filterCenterId]);
 
   async function assignPaper(event) {
     event.preventDefault();
     if (!assignmentPaperId || !assignmentCenterIds.length) {
-      setError("Choose a secure paper and at least one Sub-Center.");
+      setError("Choose a secure paper and at least one center.");
       return;
     }
     const releaseDate = new Date(releaseAt);
@@ -1663,7 +1384,6 @@ function MasterCenterPanel({ user, paperRefreshKey }) {
       return;
     }
     setSaving(true);
-    setMessage("");
     setError("");
     try {
       const response = await axios.post(
@@ -1675,136 +1395,198 @@ function MasterCenterPanel({ user, paperRefreshKey }) {
         },
         requestConfig
       );
-      const targetNames = (response.data.centers || []).map((center) => `${center.name} (${center.code})`).join(", ");
-      setMessage(`${response.data.assignment.paper_id} assigned to ${targetNames}.`);
+      const targetNames = (response.data.centers || []).map((c) => `${c.name} (${c.code})`).join(", ");
+      onNotify?.(`Assigned ${response.data.assignment.paper_id.slice(0, 10)} to ${targetNames}.`, "success");
       await loadMasterData();
       await loadAudit();
-    } catch (requestError) {
-      setError(requestError.response?.data?.detail || "Paper assignment failed.");
+    } catch (err) {
+      setError(err.response?.data?.detail || "Paper assignment failed.");
     } finally {
       setSaving(false);
     }
   }
 
-  const formatDate = (value) => value ? new Date(value).toLocaleString() : "—";
+  if (mode === "audit") {
+    return (
+      <div className="sx-view">
+        <PageHeader
+          eyebrow="ADMINISTRATION"
+          title="Activity & Audit Logs"
+          subtitle="Immutable record of registrations, uploads, paper assignments, verifications, and access events."
+          actions={
+            <Button variant="secondary" icon={<IconRefresh size={15} />} loading={loading} onClick={() => loadAudit()}>
+              Refresh
+            </Button>
+          }
+        />
+        {error && <AlertBanner variant="error">{error}</AlertBanner>}
+        <Card className="sx-animate-in">
+          <CardHeader
+            title="Audit Events"
+            subtitle={`${events.length} event${events.length === 1 ? "" : "s"} in view`}
+            actions={
+              <Select value={filterCenterId} onChange={(e) => setFilterCenterId(e.target.value)} style={{ width: 220 }}>
+                <option value="">All centers</option>
+                {centers.map((c) => <option key={c.id} value={c.id}>{c.name} ({c.code})</option>)}
+              </Select>
+            }
+          />
+          {events.length === 0 ? (
+            <EmptyState
+              icon={<IconActivity size={22} />}
+              title="No audit events"
+              description="System and security events will appear here as activity occurs."
+            />
+          ) : (
+            <div className="sx-table-wrap">
+              <table className="sx-table">
+                <thead>
+                  <tr><th>Timestamp</th><th>Event</th><th>Center</th><th>Paper</th><th>Actor</th></tr>
+                </thead>
+                <tbody>
+                  {events.map((ev, i) => (
+                    <tr key={`${ev.timestamp || "ev"}-${i}`}>
+                      <td className="sx-muted" style={{ whiteSpace: "nowrap" }}>{formatDate(ev.timestamp)}</td>
+                      <td><Badge variant="neutral">{ev.event || "Activity"}</Badge></td>
+                      <td>{(ev.center_names || []).join(", ") || ev.center_name || "—"}</td>
+                      <td className="sx-mono">{ev.paper_id ? ev.paper_id.slice(0, 12) : "—"}</td>
+                      <td>{ev.actor || ev.assigned_by || "—"}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </Card>
+      </div>
+    );
+  }
 
   return (
-    <section className="card master-center-panel">
-      <div className="master-panel-heading">
-        <div>
-          <h2>{user.role === "CONTROLLER" ? "System Center Control" : "Master Center Control"}</h2>
-          <p>{user.role === "CONTROLLER" ? "Oversee all centers, paper assignments, and audit activity." : "Generate and secure question papers, release them to your registered Sub-Centers, and review activity in your center tree."}</p>
-        </div>
-        <button className="secondary-button" type="button" onClick={() => { loadMasterData(); loadAudit(); }} disabled={loading}>
-          {loading ? "Refreshing…" : "↻ Refresh"}
-        </button>
-      </div>
+    <div className="sx-view">
+      <PageHeader
+        eyebrow="ADMINISTRATION"
+        title="Examination Centers"
+        subtitle={
+          user.role === "CONTROLLER"
+            ? "Oversee registered examination centers and schedule encrypted paper releases."
+            : "Release encrypted papers to your registered Sub-Centers and review assignments."
+        }
+        actions={
+          <Button variant="secondary" icon={<IconRefresh size={15} />} loading={loading} onClick={() => { loadMasterData(); loadAudit(); }}>
+            Refresh
+          </Button>
+        }
+      />
 
-      {error && <div className="error-banner" role="alert">{error}</div>}
-      {message && <div className="master-success" role="status">{message}</div>}
+      {error && <AlertBanner variant="error">{error}</AlertBanner>}
 
-      <div className={user.role === "MASTER_CENTER" ? "master-panel-grid master-panel-grid-single" : "master-panel-grid controller-panel-grid"}>
-        <section className="master-subsection">
-          <h3>{user.role === "MASTER_CENTER" ? "Release a secure paper to Sub-Center(s)" : "Assign a secure paper to center(s)"}</h3>
-          <p className="hint">{user.role === "MASTER_CENTER" ? "Choose one or more registered Sub-Centers in your center tree." : "Choose one or more active centers for this secure paper."}</p>
-          {papers.length === 0 && <p className="hint">Generate and secure a paper above; it will appear in this list.</p>}
-          <form onSubmit={assignPaper}>
-            <label>Secure paper
-              <select required value={assignmentPaperId} onChange={(e) => setAssignmentPaperId(e.target.value)}>
-                <option value="">Choose a paper</option>
-                {papers.map((paperItem) => <option key={paperItem.paper_id} value={paperItem.paper_id}>{paperItem.exam_name} · {paperItem.paper_id.slice(0, 10)}</option>)}
-              </select>
-            </label>
-            <label>{user.role === "MASTER_CENTER" ? "Sub-Center(s)" : "Center(s)"}
-              <select
+      <div className="sx-grid-2">
+        <Card className="sx-animate-in">
+          <CardHeader
+            title="Release Secure Paper"
+            subtitle="Schedule a time-locked encrypted release to selected center(s)"
+          />
+          <form className="sx-form-stack" onSubmit={assignPaper}>
+            <Field label="Secure paper">
+              <Select required value={assignmentPaperId} onChange={(e) => setAssignmentPaperId(e.target.value)}>
+                <option value="">Choose a secured paper</option>
+                {papers.map((p) => (
+                  <option key={p.paper_id} value={p.paper_id}>{p.exam_name} · {p.paper_id.slice(0, 10)}</option>
+                ))}
+              </Select>
+            </Field>
+            <Field label={user.role === "MASTER_CENTER" ? "Target Sub-Center(s)" : "Target Center(s)"} hint="Hold Command (Mac) or Ctrl (Windows) to select multiple.">
+              <Select
                 required
                 multiple
-                size={Math.min(5, Math.max(2, assignableCenters.length))}
+                size={Math.min(5, Math.max(3, assignableCenters.length))}
                 value={assignmentCenterIds}
-                onChange={(event) => setAssignmentCenterIds(Array.from(event.target.selectedOptions, (option) => option.value))}
+                onChange={(e) => setAssignmentCenterIds(Array.from(e.target.selectedOptions, (o) => o.value))}
               >
-                {assignableCenters.map((center) => <option key={center.id} value={center.id}>{center.name} ({center.code})</option>)}
-              </select>
-            </label>
-            <p className="hint">Select one or more centers. Use Command-click on Mac or Ctrl-click on Windows to select multiple.</p>
-            <label>Release date and time<input required type="datetime-local" value={releaseAt} onChange={(e) => setReleaseAt(e.target.value)} /></label>
-            <p className="hint">The server checks this time before releasing the paper.</p>
-            {assignableCenters.length === 0 && <p className="hint">{user.role === "MASTER_CENTER" ? "No registered Sub-Centers are available under this Master Center yet." : "No active centers are available yet."}</p>}
-            <button type="submit" disabled={saving || !papers.length || !assignableCenters.length || !assignmentCenterIds.length}>{saving ? "Saving…" : "Release Paper"}</button>
+                {assignableCenters.map((c) => <option key={c.id} value={c.id}>{c.name} ({c.code})</option>)}
+              </Select>
+            </Field>
+            <Field label="Release date & time" hint="Enforced server-side before decryption is allowed.">
+              <Input required type="datetime-local" value={releaseAt} onChange={(e) => setReleaseAt(e.target.value)} />
+            </Field>
+            <div>
+              <Button
+                type="submit"
+                variant="primary"
+                loading={saving}
+                disabled={!papers.length || !assignableCenters.length || !assignmentCenterIds.length}
+                icon={<IconLock size={15} />}
+              >
+                Schedule Release
+              </Button>
+            </div>
           </form>
-        </section>
+        </Card>
+
+        <Card className="sx-animate-in" style={{ animationDelay: "60ms" }}>
+          <CardHeader
+            title="Registered Centers"
+            subtitle={`${centers.length} center${centers.length === 1 ? "" : "s"} in your hierarchy`}
+          />
+          {centers.length === 0 ? (
+            <EmptyState icon={<IconBuilding size={22} />} title="No centers registered" description="Registered Master and Sub-Centers will appear here." />
+          ) : (
+            <div className="sx-table-wrap">
+              <table className="sx-table">
+                <thead><tr><th>Center</th><th>Code</th><th>Type / Parent</th><th>Status</th></tr></thead>
+                <tbody>
+                  {centers.map((c) => (
+                    <tr key={c.id}>
+                      <td><strong>{c.name}</strong></td>
+                      <td className="sx-mono">{c.code}</td>
+                      <td className="sx-muted">{c.parent_center_name || "Master Center"}</td>
+                      <td><Badge variant={c.is_active ? "success" : "danger"} dot>{c.is_active ? "Active" : "Inactive"}</Badge></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </Card>
       </div>
 
-      <div className="master-subsection">
-        <h3>Registered centers</h3>
-        {centers.length === 0 ? <p className="hint">No centers registered yet.</p> : (
-          <div className="master-table-wrap">
-            <table className="master-table">
-              <thead><tr><th>Center</th><th>Code</th><th>Parent</th><th>Officer login</th><th>Status</th></tr></thead>
-              <tbody>{centers.map((center) => (
-                <tr key={center.id}>
-                  <td>{center.name}</td><td>{center.code}</td>
-                  <td>{center.parent_center_name || "Master center"}</td>
-                  <td>{center.officer_usernames || "—"}</td>
-                  <td>{center.is_active ? "Active" : "Inactive"}</td>
-                </tr>
-              ))}</tbody>
-            </table>
-          </div>
-        )}
-      </div>
-
-      <div className="master-subsection">
-        <h3>Paper assignments</h3>
-        {assignments.length === 0 ? <p className="hint">No papers assigned to centers yet.</p> : (
-          <div className="master-table-wrap">
-            <table className="master-table">
-              <thead><tr><th>Paper</th><th>Center</th><th>Main center</th><th>Release</th><th>Status</th></tr></thead>
-              <tbody>{assignments.map((assignment) => (
-                <tr key={assignment.assignment_id}>
-                  <td><strong>{assignment.exam_name || "Secure paper"}</strong><small>{assignment.paper_id}</small></td>
-                  <td>{assignment.center_name} ({assignment.center_code})</td>
-                  <td>{assignment.parent_center_name || "Master center"}</td>
-                  <td>{formatDate(assignment.release_at)}</td><td>{assignment.status}</td>
-                </tr>
-              ))}</tbody>
-            </table>
-          </div>
-        )}
-      </div>
-
-      <div className="master-subsection">
-        <div className="master-audit-heading">
-          <div><h3>Center audit history</h3><p className="hint">Review registrations, assignments, logins, face checks, and paper access within the center tree you manage.</p></div>
-          <label>Filter center
-            <select value={filterCenterId} onChange={(e) => setFilterCenterId(e.target.value)}>
-              <option value="">All centers</option>
-              {centers.map((center) => <option key={center.id} value={center.id}>{center.name} ({center.code})</option>)}
-            </select>
-          </label>
+      <Card padded={false} className="sx-animate-in" style={{ animationDelay: "100ms" }}>
+        <div style={{ padding: "20px 24px 0" }}>
+          <CardHeader title="Paper Assignments" subtitle="Active and scheduled encrypted distributions" />
         </div>
-        {events.length === 0 ? <p className="hint">No audit events for this selection yet.</p> : (
-          <div className="master-table-wrap">
-            <table className="master-table">
-              <thead><tr><th>Time</th><th>Event</th><th>Center</th><th>Paper</th><th>Actor</th></tr></thead>
-              <tbody>{events.map((event, index) => (
-                <tr key={`${event.timestamp || "event"}-${index}`}>
-                  <td>{formatDate(event.timestamp)}</td><td>{event.event || "Activity"}</td>
-                  <td>{(event.center_names || []).join(", ") || event.center_name || "—"}</td>
-                  <td>{event.paper_id || "—"}</td><td>{event.actor || event.assigned_by || "—"}</td>
-                </tr>
-              ))}</tbody>
+        {assignments.length === 0 ? (
+          <EmptyState icon={<IconFileText size={22} />} title="No assignments yet" description="Schedule a paper release above to distribute it to centers." />
+        ) : (
+          <div className="sx-table-wrap is-flush">
+            <table className="sx-table">
+              <thead><tr><th>Paper</th><th>Center</th><th>Release Time</th><th>Status</th></tr></thead>
+              <tbody>
+                {assignments.map((a) => (
+                  <tr key={a.assignment_id}>
+                    <td>
+                      <div className="sx-cell-title">
+                        <strong>{a.exam_name || "Secure Paper"}</strong>
+                        <small>{a.paper_id.slice(0, 12)}</small>
+                      </div>
+                    </td>
+                    <td>{a.center_name} ({a.center_code})</td>
+                    <td className="sx-muted">{formatDate(a.release_at)}</td>
+                    <td><Badge variant="info" dot>{a.status}</Badge></td>
+                  </tr>
+                ))}
+              </tbody>
             </table>
           </div>
         )}
-      </div>
-    </section>
+      </Card>
+    </div>
   );
 }
 
-// ============================================================
-// MAIN APP
-// ============================================================
+/* ============================================================================
+   MAIN APPLICATION SHELL
+   ============================================================================ */
 
 function App() {
   const restoredToken = localStorage.getItem("suraksh_token");
@@ -1813,1031 +1595,977 @@ function App() {
   }
 
   const [user, setUser] = useState(() => {
-
-    const savedUser =
-      localStorage.getItem(
-        "suraksh_user"
-      );
-
-    return savedUser
-      ? JSON.parse(savedUser)
-      : null;
+    const saved = localStorage.getItem("suraksh_user");
+    return saved ? JSON.parse(saved) : null;
   });
+  const [showIntro, setShowIntro] = useState(() => {
+    if (localStorage.getItem("suraksh_user")) return false;
+    try {
+      return sessionStorage.getItem("suraksh_intro_seen") !== "1";
+    } catch {
+      return true;
+    }
+  });
+  const [dashboardSummaryCache, setDashboardSummaryCache] = useState(null);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [profileOpen, setProfileOpen] = useState(false);
+  const [activeNav, setActiveNav] = useState("dashboard");
+  const [globalSearch, setGlobalSearch] = useState("");
+  const [librarySearch, setLibrarySearch] = useState("");
 
+  const [allBanks, setAllBanks] = useState([]);
+  const [selectedBankId, setSelectedBankId] = useState("ALL");
   const [bank, setBank] = useState(null);
-  const [pendingUploadFile, setPendingUploadFile] = useState(null);
-  const [extractionPreview, setExtractionPreview] = useState(null);
-  const [crossCenterDuplicateWarning, setCrossCenterDuplicateWarning] = useState(false);
   const [questions, setQuestions] = useState([]);
+  const [availability, setAvailability] = useState(null);
   const [count, setCount] = useState(5);
   const [selectedTopics, setSelectedTopics] = useState([]);
-  const [bloomDistribution, setBloomDistribution] = useState({});
-  const [automaticBloomDistribution, setAutomaticBloomDistribution] = useState(null);
-  const [customizeBloomDistribution, setCustomizeBloomDistribution] = useState(false);
-  const [name, setName] =
-    useState("Question Paper");
-  const [showQuestionBank, setShowQuestionBank] = useState(false);
+  const [selectedQuestionIds, setSelectedQuestionIds] = useState([]);
+  const [shortageInfo, setShortageInfo] = useState(null);
+  const [name, setName] = useState("Question Paper");
   const [paper, setPaper] = useState(null);
   const [recentPapers, setRecentPapers] = useState([]);
   const [paperListRevision, setPaperListRevision] = useState(0);
-  const [status, setStatus] = useState("");
-  const [loading, setLoading] =
-    useState(false);
+  const [toast, setToast] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [libraryBankId, setLibraryBankId] = useState("");
 
-  const [security, setSecurity] =
-    useState(null);
+  const [security, setSecurity] = useState(null);
   const [releaseAt, setReleaseAt] = useState("");
+
+  const notify = (message, type = "info") => setToast({ message, type, id: Date.now() });
+  const navigateTo = (section) => {
+    setActiveNav(section);
+    setMobileNavOpen(false);
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  };
+
+  useEffect(() => {
+    if (!toast?.message) return undefined;
+    const t = window.setTimeout(() => setToast(null), 5000);
+    return () => window.clearTimeout(t);
+  }, [toast?.id]);
 
   useEffect(() => {
     if (!user) return;
-    axios.get(`${API}/exam/generated-papers`)
-      .then((response) => setRecentPapers(response.data.papers || []))
-      .catch(() => setRecentPapers([]));
+    axios.get(`${API}/exam/generated-papers`).then((r) => setRecentPapers(r.data.papers || [])).catch(() => setRecentPapers([]));
+    axios.get(`${API}/question-bank`, { headers: { "Cache-Control": "no-store" } }).then((r) => setAllBanks(r.data.banks || [])).catch(() => setAllBanks([]));
   }, [user, paperListRevision]);
 
   useEffect(() => {
-    if (!bank?.bank_id || !Number.isInteger(Number(count)) || Number(count) < 1) {
-      setAutomaticBloomDistribution(null);
+    if (!user || activeNav !== "create-paper") return;
+    const params = new URLSearchParams();
+    if (selectedBankId) params.set("bank_id", selectedBankId);
+    selectedTopics.forEach((t) => params.append("topics", t));
+    axios.get(`${API}/question-bank/availability?${params.toString()}`, { headers: { "Cache-Control": "no-store" } })
+      .then((res) => setAvailability(res.data))
+      .catch(() => setAvailability(null));
+  }, [user, activeNav, selectedBankId, selectedTopics, paperListRevision]);
+
+  async function selectBankById(bankId, targetNav = "create-paper") {
+    const nextId = bankId || "ALL";
+    setSelectedBankId(nextId);
+    setSelectedTopics([]);
+    setSelectedQuestionIds([]);
+    setShortageInfo(null);
+    if (nextId === "ALL") {
+      setBank(null);
+      setQuestions([]);
+      if (targetNav) navigateTo(targetNav);
       return;
     }
-    let active = true;
-    axios.post(`${API}/exam/bloom-distribution`, {
-      bank_id: bank.bank_id,
-      number_of_questions: Number(count),
-      topics: selectedTopics,
-    }).then((response) => {
-      if (active) setAutomaticBloomDistribution(response.data.bloom_distribution);
-    }).catch((error) => {
-      if (active) setAutomaticBloomDistribution({ error: error.response?.data?.detail || "Could not calculate Bloom distribution." });
-    });
-    return () => { active = false; };
-  }, [bank?.bank_id, count, selectedTopics]);
-
-  // ----------------------------------------------------------
-  // UPLOAD QUESTION BANK
-  // ----------------------------------------------------------
-
-  async function upload(e) {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setLoading(true);
-    setStatus("Inspecting pages and extracting question candidates for review...");
-    setPendingUploadFile(file);
-    setExtractionPreview(null);
-    setCrossCenterDuplicateWarning(false);
     try {
-      const fd = new FormData();
-      fd.append("file", file);
-      const r = await axios.post(`${API}/question-bank/preview`, fd);
-      if (r.data.requires_confirmation && r.data.duplicate_source_warning) {
-        setCrossCenterDuplicateWarning(true);
-        setStatus(r.data.message);
-        return;
-      }
-      setExtractionPreview(r.data);
-      const report = r.data.report;
-      setStatus(`${report.accepted_questions} question candidates extracted from ${report.pages_processed} pages. Review the report before classification.`);
-    } catch (e) {
-      const detail = e.response?.data?.detail;
-      setPendingUploadFile(null);
-      if (detail?.code === "DUPLICATE_SAME_CENTER") {
-        const references = (detail.existing_banks || []).map((bank) =>
-          `${bank.filename || "existing bank"} (ID ${bank.bank_id})`).join(", ");
-        setStatus(`${detail.message}${references ? ` Existing bank: ${references}.` : ""}`);
-      } else {
-        setStatus(typeof detail === "string" ? detail : detail?.message || "Could not inspect this file.");
-      }
-    } finally {
-      setLoading(false);
-      e.target.value = "";
+      const res = await axios.get(`${API}/question-bank/${nextId}/questions`, { headers: { "Cache-Control": "no-store" } });
+      const meta = allBanks.find((b) => b.bank_id === nextId) || { bank_id: nextId, filename: res.data.filename || "Question Bank" };
+      const loaded = { ...meta, ...res.data, bank_id: nextId, question_count: res.data.count, questions: res.data.questions || [] };
+      setBank(loaded);
+      setQuestions(loaded.questions);
+      setCount((prev) => Math.max(1, Math.min(prev || 5, loaded.question_count || 1)));
+      if (targetNav) navigateTo(targetNav);
+    } catch (err) {
+      notify(err.response?.data?.detail || "Could not open question bank.", "error");
     }
   }
 
-  async function continueCrossCenterDuplicatePreview() {
-    const file = pendingUploadFile;
-    if (!file) return;
-    setLoading(true);
-    setStatus("Checking the confirmed center-owned copy and preparing its extraction preview...");
-    try {
-      const fd = new FormData();
-      fd.append("file", file);
-      fd.append("confirm_cross_center_duplicate", "true");
-      const response = await axios.post(`${API}/question-bank/preview`, fd);
-      if (response.data.requires_confirmation) {
-        setStatus(response.data.message || "Cross-center duplicate confirmation is still required.");
-        return;
-      }
-      setExtractionPreview(response.data);
-      setCrossCenterDuplicateWarning(false);
-      const report = response.data.report;
-      setStatus(`${report.accepted_questions} question candidates extracted from ${report.pages_processed} pages. Review the report before classification.`);
-    } catch (error) {
-      const detail = error.response?.data?.detail;
-      if (detail?.code === "DUPLICATE_SAME_CENTER") {
-        setPendingUploadFile(null);
-        const references = (detail.existing_banks || []).map((bank) =>
-          `${bank.filename || "existing bank"} (ID ${bank.bank_id})`).join(", ");
-        setStatus(`${detail.message}${references ? ` Existing bank: ${references}.` : ""}`);
-      } else {
-        setStatus(typeof detail === "string" ? detail : detail?.message || "Could not inspect this file.");
-      }
-    } finally {
-      setLoading(false);
+  async function generate(options = {}) {
+    const allowPartial = Boolean(options.allowPartial);
+    if (!Number.isInteger(Number(count)) || Number(count) < 1) {
+      notify("Enter a positive question count.", "error");
+      return;
     }
-  }
-
-  async function confirmUpload({ confirmCrossCenterDuplicate = false } = {}) {
-    const file = pendingUploadFile;
-    if (!file) return;
-    const allowCenterCopy = confirmCrossCenterDuplicate || Boolean(extractionPreview?.report?.cross_center_duplicate);
+    const availableCount = availability?.available_count ?? availability?.total_extracted;
+    if (!allowPartial && typeof availableCount === "number" && Number(count) > availableCount) {
+      setShortageInfo({
+        requested: Number(count),
+        available: availableCount,
+        message: availableCount === 0
+          ? "No extracted questions match your selected bank and topic filters."
+          : `You requested ${count} questions, but only ${availableCount} valid extracted question(s) are available.`,
+      });
+      return;
+    }
     setLoading(true);
-    setStatus("Securing the source and starting question classification...");
+    setShortageInfo(null);
     setPaper(null);
     setSecurity(null);
     setReleaseAt("");
-
     try {
-
-      const fd =
-        new FormData();
-
-      fd.append("file", file);
-      if (allowCenterCopy) fd.append("confirm_cross_center_duplicate", "true");
-
-      const token = localStorage.getItem("suraksh_token");
-
-if (!token) {
-  setStatus("Session expired. Please login again.");
-  return;
-}
-
-        const r =
-          await axios.post(
-            `${API}/question-bank/upload`,
-            fd,
-            {
-              headers: {
-                Authorization: `Bearer ${token}`,
-              },
-            }
-          );
-
-      setBank(r.data);
-      setPendingUploadFile(null);
-      setExtractionPreview(null);
-      setQuestions(
-        r.data.questions
-      );
-      setSelectedTopics([]);
-      setBloomDistribution({});
-      setCustomizeBloomDistribution(false);
-
-      setShowQuestionBank(true);
-
-      setCount(
-        Math.min(
-          5,
-          r.data.question_count
-        )
-      );
-
-      setStatus(r.data.held_count
-        ? `${r.data.question_count} questions extracted; ${r.data.held_count} need successful AI classification verification before generation.`
-        : `${r.data.question_count} questions extracted; ${r.data.approved_count} approved for paper generation.`);
-
-    } catch (e) {
-
-      const detail = e.response?.data?.detail;
-      if (detail?.code === "CROSS_CENTER_DUPLICATE_CONFIRMATION_REQUIRED") {
-        setCrossCenterDuplicateWarning(true);
-        setStatus(detail.message);
-      } else if (detail?.code === "DUPLICATE_SAME_CENTER") {
-        const references = (detail.existing_banks || []).map((bank) =>
-          `${bank.filename || "existing bank"} (ID ${bank.bank_id})`).join(", ");
-        setPendingUploadFile(null);
-        setExtractionPreview(null);
-        setCrossCenterDuplicateWarning(false);
-        setStatus(`${detail.message}${references ? ` Existing bank: ${references}.` : ""}`);
-      } else {
-        setStatus(typeof detail === "string" ? detail : (detail?.message || "Could not process the file."));
-      }
-
-    } finally {
-
-      setLoading(false);
-
-    }
-  }
-
-  async function retryQuestionClassification(question) {
-    setLoading(true);
-    try {
-      const response = await axios.post(
-        `${API}/question-bank/${bank.bank_id}/questions/${question.question_id}/reclassify`,
-      );
-      setQuestions((previous) => previous.map((item) =>
-        item.question_id === question.question_id ? response.data.question : item));
-      setStatus(response.data.status === "APPROVED"
-        ? `Classification verified as ${response.data.question.bloom_level}.`
-        : `Question remains on HOLD: ${response.data.hold_reason || "verification is still required"}`);
-    } catch (error) {
-      setStatus(error.response?.data?.detail || "Could not retry classification.");
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  // ----------------------------------------------------------
-  // GENERATE PAPER
-  // ----------------------------------------------------------
-
-  async function generate() {
-
-    if (!bank) return;
-
-    if (customizeBloomDistribution && Object.values(bloomDistribution).reduce((sum, value) => sum + Number(value || 0), 0) !== Number(count)) {
-      setStatus(`Custom Bloom counts must total exactly ${count}.`);
-      return;
-    }
-
-    if (
-      count < 1 ||
-      count > questions.length
-    ) {
-
-      setStatus(
-        `Enter a number between 1 and ${questions.length}.`
-      );
-
-      return;
-    }
-
-    setLoading(true);
-    setPaper(null);
-    setSecurity(null);
-    setReleaseAt("");
-
-    setStatus(
-      "Selecting approved questions against the generation blueprint..."
-    );
-
-    try {
-
-      const r =
-        await axios.post(
-          `${API}/exam/generate`,
-          {
-            bank_id: bank.bank_id,
-            number_of_questions:
-              Number(count),
-            topics: selectedTopics,
-            bloom_distribution: customizeBloomDistribution ? Object.fromEntries(
-              Object.entries(bloomDistribution).filter(([, value]) => Number(value) > 0)
-                .map(([level, value]) => [level, Number(value)])
-            ) : {},
-            exam_name: name,
-          }
-        );
-
+      const payload = {
+        bank_id: selectedBankId || "ALL",
+        number_of_questions: Number(count),
+        topics: selectedTopics,
+        allow_partial: allowPartial,
+        selected_question_ids: selectedBankId !== "ALL" ? selectedQuestionIds : [],
+        exam_name: name.trim() || "Question Paper",
+      };
+      const r = await axios.post(`${API}/exam/generate`, payload);
       setPaper(r.data);
-      setPaperListRevision((revision) => revision + 1);
-
-      setStatus(
-        "Question paper generated in random order."
-      );
-
+      setPaperListRevision((v) => v + 1);
+      navigateTo("generated-papers");
+      notify(`Question paper generated with ${r.data.question_count} questions.`, "success");
     } catch (e) {
-
-      setStatus(
-        e.response?.data?.detail ||
-          "Generation failed."
-      );
-
+      const detail = e.response?.data?.detail || "Generation failed.";
+      if (typeof detail === "string" && detail.includes("Only ")) {
+        const match = detail.match(/Only (\d+) distinct/);
+        if (match) setShortageInfo({ requested: Number(count), available: Number(match[1]), message: detail });
+      }
+      notify(detail, "error");
     } finally {
-
       setLoading(false);
-
     }
   }
-
-  // ----------------------------------------------------------
-  // SECURE PAPER
-  // ----------------------------------------------------------
 
   async function securePaper() {
-
     if (!paper) return;
-
     let releaseAtISO = null;
     if (user?.role === "CONTROLLER" && releaseAt) {
-      const releaseDate = new Date(releaseAt);
-      if (Number.isNaN(releaseDate.getTime()) || releaseDate <= new Date()) {
-        setStatus("Choose a valid future release date and time.");
+      const d = new Date(releaseAt);
+      if (Number.isNaN(d.getTime()) || d <= new Date()) {
+        notify("Choose a valid future release date and time.", "error");
         return;
       }
-      releaseAtISO = releaseDate.toISOString();
+      releaseAtISO = d.toISOString();
     }
-
     setLoading(true);
-
-    setStatus(
-      "Encrypting, hashing, signing, and securely storing the paper..."
-    );
-
     try {
-
-      const r =
-        await axios.post(
-          `${API}/exam/${paper.paper_id}/secure`,
-          { release_at: user?.role === "CONTROLLER" ? releaseAtISO : null }
-        );
-
+      const r = await axios.post(`${API}/exam/${paper.paper_id}/secure`, {
+        release_at: user?.role === "CONTROLLER" ? releaseAtISO : null,
+      });
       setSecurity(r.data);
-      setPaperListRevision((revision) => revision + 1);
-
-      setStatus(
-        "Paper encrypted and securely stored."
-      );
-
+      setPaperListRevision((v) => v + 1);
+      notify("Paper encrypted, signed, and securely stored.", "success");
     } catch (e) {
-
-      setStatus(
-        e.response?.data?.detail ||
-          "Security processing failed."
-      );
-
+      notify(e.response?.data?.detail || "Security processing failed.", "error");
     } finally {
-
       setLoading(false);
-
     }
   }
-
-  // ----------------------------------------------------------
-  // VERIFY PAPER
-  // ----------------------------------------------------------
 
   async function verifyPaper() {
-
     if (!paper) return;
-
     setLoading(true);
-
-    setStatus(
-      "Verifying encrypted package signature and original PDF hashes..."
-    );
-
     try {
-
-      const r =
-        await axios.post(
-          `${API}/exam/${paper.paper_id}/verify`
-        );
-
-      setStatus(
+      const r = await axios.post(`${API}/exam/${paper.paper_id}/verify`);
+      notify(
         r.data.valid
           ? r.data.original_pdf_hashes_valid
-            ? "Encrypted package signature and original PDF SHA-256 / Keccak-256 verified."
-            : "Encrypted package signature verified; original PDF digest metadata is unavailable for this legacy paper."
-          : r.data.reason
+            ? "Signature and SHA-256 / Keccak-256 integrity verified."
+            : "Package signature verified."
+          : r.data.reason,
+        r.data.valid ? "success" : "error"
       );
-
     } catch (e) {
-
-      setStatus(
-        e.response?.data?.detail ||
-          "Verification failed."
-      );
-
+      notify(e.response?.data?.detail || "Verification failed.", "error");
     } finally {
-
       setLoading(false);
-
     }
   }
 
-  // ----------------------------------------------------------
-  // SECURE DOWNLOAD
-  // ----------------------------------------------------------
-
   async function secureDownload() {
-
     if (!paper || !security) return;
     try {
       const response = await axios.get(`${API}/exam/${paper.paper_id}/secure-download`, { responseType: "blob" });
-      const downloadUrl = URL.createObjectURL(response.data);
+      const url = URL.createObjectURL(response.data);
       const link = document.createElement("a");
-      link.href = downloadUrl;
+      link.href = url;
       link.download = `Suraksh_${paper.paper_id}.pdf`;
       link.click();
-      window.setTimeout(() => URL.revokeObjectURL(downloadUrl), 1000);
-      setStatus("Secure paper downloaded.");
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      notify("Secure paper PDF downloaded.", "success");
     } catch (e) {
-      setStatus(e.response?.data?.detail || "Secure download failed.");
+      notify(e.response?.data?.detail || "Secure download failed.", "error");
     }
   }
-
-  // ----------------------------------------------------------
-  // PDF
-  // ----------------------------------------------------------
 
   async function pdf() {
-
     if (!paper) return;
-
     setLoading(true);
-    setStatus("Generating PDF...");
-
     try {
-
-      const r =
-        await axios.post(
-          `${API}/exam/${paper.paper_id}/generate-pdf`
-        );
+      const r = await axios.post(`${API}/exam/${paper.paper_id}/generate-pdf`);
       const response = await axios.get(`${API_BASE_URL}${r.data.download_url}`, { responseType: "blob" });
-      const downloadUrl = URL.createObjectURL(response.data);
+      const url = URL.createObjectURL(response.data);
       const link = document.createElement("a");
-      link.href = downloadUrl;
+      link.href = url;
       link.download = `Suraksh_${paper.paper_id}.pdf`;
       link.click();
-      window.setTimeout(() => URL.revokeObjectURL(downloadUrl), 1000);
-
-      setStatus(
-        "PDF generated successfully."
-      );
-
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      notify("PDF downloaded successfully.", "success");
     } catch (e) {
-
-      setStatus(
-        e.response?.data?.detail ||
-          "PDF generation failed."
-      );
-
+      notify(e.response?.data?.detail || "PDF generation failed.", "error");
     } finally {
-
       setLoading(false);
-
     }
   }
 
-  // ----------------------------------------------------------
-  // LOGOUT
-  // ----------------------------------------------------------
+  async function resumePaper(item) {
+    setLoading(true);
+    try {
+      if (user.role === "CONTROLLER") {
+        const res = await axios.get(`${API}/exam/generated-papers/${item.paper_id}`);
+        const p = res.data;
+        setPaper({
+          paper_id: p.paper_id,
+          exam_name: p.exam_name,
+          created_at: p.created_at || item.created_at,
+          topics: p.blueprint?.topics || item.blueprint?.topics || [],
+          question_count: (p.questions || []).length,
+          questions: (p.questions || []).map((q, idx) => ({
+            number: idx + 1,
+            source_question: q.source_number,
+            question_id: q.question_id,
+            topic: q.topic,
+            marks: q.marks,
+            text: q.text,
+            formatted: q.formatted,
+          })),
+        });
+      } else {
+        setPaper({
+          paper_id: item.paper_id,
+          exam_name: item.exam_name,
+          created_at: item.created_at,
+          topics: item.blueprint?.topics || [],
+          question_count: item.blueprint?.number_of_questions || 0,
+          questions: [],
+        });
+      }
+      setSecurity(null);
+      navigateTo("generated-papers");
+    } catch (err) {
+      notify(err.response?.data?.detail || "Could not load saved paper.", "error");
+    } finally {
+      setLoading(false);
+    }
+  }
 
   function logout() {
-
-    localStorage.removeItem(
-      "suraksh_token"
-    );
-
-    localStorage.removeItem(
-      "suraksh_user"
-    );
-
-    delete axios
-      .defaults
-      .headers
-      .common
-      .Authorization;
-
+    localStorage.removeItem("suraksh_token");
+    localStorage.removeItem("suraksh_user");
+    delete axios.defaults.headers.common.Authorization;
     setUser(null);
   }
 
-  const paperShareLink = paper
-    && security?.share_token
-    ? `${window.location.origin}${window.location.pathname}?paper=${encodeURIComponent(paper.paper_id)}#token=${encodeURIComponent(security.share_token)}`
-    : "";
+  const paperShareLink =
+    paper && security?.share_token
+      ? `${window.location.origin}${window.location.pathname}?paper=${encodeURIComponent(paper.paper_id)}#token=${encodeURIComponent(security.share_token)}`
+      : "";
 
-  // ----------------------------------------------------------
-  // LOGIN PAGE
-  // ----------------------------------------------------------
+  const finishIntro = () => {
+    try {
+      sessionStorage.setItem("suraksh_intro_seen", "1");
+    } catch { /* ignore storage restrictions */ }
+    setShowIntro(false);
+  };
 
   if (!user) {
     return (
-      <Login
-        onLogin={setUser}
-      />
+      <>
+        {showIntro && <IntroScreen onComplete={finishIntro} />}
+        <Login onLogin={setUser} />
+      </>
     );
   }
 
-  // ----------------------------------------------------------
-  // CENTER OFFICER
-  // ----------------------------------------------------------
-
-  if (
-    user.role ===
-    "CENTER_OFFICER"
-  ) {
-
-    return (
-      <CenterOfficerDashboard
-        user={user}
-        onLogout={logout}
-        paperId={sharedPaperId}
-      />
-    );
+  if (user.role === "CENTER_OFFICER") {
+    return <CenterOfficerDashboard user={user} onLogout={logout} paperId={sharedPaperId} />;
   }
 
-  // ----------------------------------------------------------
-  // MASTER CENTER / CONTROLLER DASHBOARD
-  // ----------------------------------------------------------
+  const isAdmin = user.role === "CONTROLLER" || user.role === "MASTER_CENTER";
+  const currentMeta = NAV_META[activeNav] || NAV_META.dashboard;
+  const availableCount = availability?.available_count ?? availability?.total_extracted ?? 0;
+  const requestRatio = availableCount > 0 ? Math.min(100, Math.round((Math.max(0, Number(count) || 0) / availableCount) * 100)) : 0;
+  const isOver = Number(count) > availableCount && availability !== null;
+  const selectedBankMeta = selectedBankId === "ALL" ? null : allBanks.find((b) => b.bank_id === selectedBankId);
+
+  const navGroups = [
+    {
+      caption: "Overview",
+      items: [{ key: "dashboard", label: "Dashboard", icon: <IconDashboard size={17} /> }],
+    },
+    {
+      caption: "Question Bank",
+      items: [
+        { key: "upload", label: "Upload Documents", icon: <IconUpload size={17} /> },
+        { key: "banks", label: "Question Banks", icon: <IconFolder size={17} /> },
+        { key: "library", label: "Question Library", icon: <IconLibrary size={17} /> },
+      ],
+    },
+    {
+      caption: "Question Papers",
+      items: [
+        { key: "create-paper", label: "Create Question Paper", icon: <IconFilePlus size={17} /> },
+        { key: "generated-papers", label: "Generated Papers", icon: <IconFileText size={17} /> },
+        { key: "paper-history", label: "Paper History", icon: <IconHistory size={17} /> },
+      ],
+    },
+    ...(isAdmin
+      ? [{
+          caption: "Administration",
+          items: [
+            { key: "centers", label: "Examination Centers", icon: <IconBuilding size={17} /> },
+            { key: "users", label: "User Management", icon: <IconUsers size={17} /> },
+            { key: "audit", label: "Activity & Audit Logs", icon: <IconActivity size={17} /> },
+            { key: "settings", label: "Settings", icon: <IconSettings size={17} /> },
+          ],
+        }]
+      : []),
+  ];
 
   return (
+    <div className={`sx-shell ${sidebarCollapsed ? "is-collapsed" : ""}`}>
+      <aside className={`sx-sidebar ${mobileNavOpen ? "mobile-open" : ""}`} aria-label="Primary navigation">
+        <a
+          className="sx-sidebar-brand"
+          href="#dashboard"
+          onClick={(e) => { e.preventDefault(); navigateTo("dashboard"); }}
+        >
+          <SurakshLogo size={30} />
+          <span className="sx-brand-copy">
+            <strong>SURAKSH</strong>
+            <small>Secure Assessments</small>
+          </span>
+        </a>
 
-    <div className="app">
-
-      <header className="app-header">
-
-        <div>
-          <h1>Suraksh</h1>
-          <p>
-            Secure Question Paper System
-          </p>
-        </div>
-
-        <div className="user-area">
-
-          <div className="user-info">
-            <strong>
-              {user.username}
-            </strong>
-            <span>{user.role === "MASTER_CENTER" ? "Master Center" : "System Controller"}</span>
-          </div>
-
-          <button
-            className="logout-button"
-            onClick={logout}
-          >
-            Logout
-          </button>
-
-        </div>
-
-      </header>
-
-      <main>
-
-        {user.role === "CONTROLLER" && (
-          <MasterCenterPanel user={user} paperRefreshKey={security?.paper_id} />
-        )}
-
-        <section className="card">
-
-          <h2>
-            1. Upload Question Bank
-          </h2>
-
-          <p>
-            Upload a PPTX or PDF containing
-            your existing questions.
-          </p>
-
-          <input
-            type="file"
-            accept=".pptx,.pdf"
-            onChange={upload}
-          />
-
-          {crossCenterDuplicateWarning && !extractionPreview && (
-            <div className="login-error" role="alert">
-              <p>The same source file is already stored by another center. This will create a separate copy owned by your center; question content and review status will not be shared.</p>
-              <button type="button" disabled={loading} onClick={continueCrossCenterDuplicatePreview}>
-                Confirm this center-owned copy and continue
-              </button>
-              <button type="button" className="secondary-button" disabled={loading} onClick={() => {
-                setPendingUploadFile(null);
-                setCrossCenterDuplicateWarning(false);
-                setStatus("Duplicate source upload cancelled.");
-              }}>Cancel</button>
-            </div>
-          )}
-
-          {crossCenterDuplicateWarning && extractionPreview && (
-            <div className="login-error" role="alert">
-              <p>{status} This file will remain a separate copy owned by your center.</p>
-              <button type="button" disabled={loading} onClick={() => confirmUpload({ confirmCrossCenterDuplicate: true })}>
-                Confirm separate center copy and classify
-              </button>
-              <button type="button" className="secondary-button" disabled={loading} onClick={() => {
-                setPendingUploadFile(null);
-                setExtractionPreview(null);
-                setCrossCenterDuplicateWarning(false);
-                setStatus("Duplicate source upload cancelled.");
-              }}>Cancel</button>
-            </div>
-          )}
-
-          {extractionPreview && (
-            <div className="extraction-preview" role="region" aria-label="Question extraction report">
-              <h3>Extraction report: {extractionPreview.filename}</h3>
-              <p>
-                {extractionPreview.report.pages_processed} pages processed; {extractionPreview.report.text_extracted} text characters; {extractionPreview.report.candidate_questions} candidates; {extractionPreview.report.accepted_questions} accepted; {extractionPreview.report.rejected_candidates} rejected; {extractionPreview.report.duplicates} exact duplicates.
-              </p>
-              {extractionPreview.report.ocr_required_pages.length > 0 && (
-                <p className="login-error">OCR is required on page(s): {extractionPreview.report.ocr_required_pages.join(", ")}. Those pages have not been classified.</p>
-              )}
-              <ul>
-                {extractionPreview.report.pages.map((page) => (
-                  <li key={page.page}>Page {page.page}: {page.text_characters} text characters, {page.candidate_questions} candidates, {page.accepted_questions} accepted, {page.rejected_candidates} rejected{page.ocr_required ? " — OCR required" : ""}{page.multi_column_suspected ? " — multi-column layout" : ""}{page.table_like_layout_suspected ? " — table-like spacing" : ""}{page.equation_like_content ? " — equation-like content" : ""}{page.diagram_or_vector_art_present ? " — image/vector diagram" : ""}{page.failure_reasons.length ? ` — ${page.failure_reasons.join("; ")}` : ""}</li>
-                ))}
-              </ul>
-              <p className="hint">Review the extracted question text below. Classification and storage begin only after you confirm. This report cannot verify image content, equations, tables, or reading order automatically.</p>
-              <ol className="extraction-question-list">
-                {extractionPreview.questions.map((question, index) => (
-                  <li key={`${question.source_number}-${index}`}><strong>Source question {question.source_number}</strong><div>{question.text}</div></li>
-                ))}
-              </ol>
-              <button type="button" className="primary-button" onClick={() => confirmUpload({ confirmCrossCenterDuplicate: Boolean(extractionPreview.report.cross_center_duplicate) })} disabled={loading || crossCenterDuplicateWarning || extractionPreview.report.accepted_questions === 0 || extractionPreview.report.ocr_required_pages.length > 0}>
-                {extractionPreview.report.ocr_required_pages.length > 0 ? "OCR required before classification" : extractionPreview.report.cross_center_duplicate ? "Confirm separate copy and classify" : "Confirm and classify"}
-              </button>
-              <button type="button" className="secondary-button" onClick={() => { setPendingUploadFile(null); setExtractionPreview(null); setCrossCenterDuplicateWarning(false); setStatus("Upload cancelled before classification."); }}>Cancel</button>
-            </div>
-          )}
-
-          {bank && (
-  <div className="success">
-
-    <b>{bank.filename}</b>
-
-    <span>
-      {questions.length} questions detected
-    </span>
-
-    <button
-      className="secondary-button"
-      onClick={() =>
-        setShowQuestionBank(!showQuestionBank)
-      }
-    >
-      {showQuestionBank
-        ? "Hide Question Bank"
-        : "👁 View Question Bank"}
-    </button>
-
-  </div>
-)}
-
-        </section>
-
-        <SavedQuestionBankReview />
-
-        <section className="card">
-
-          <h2>
-            2. Generate Question Paper
-          </h2>
-
-          <label>
-
-            Exam Name
-
-            <input
-              value={name}
-              onChange={(e) =>
-                setName(e.target.value)
-              }
-            />
-
-          </label>
-
-          <label>
-
-            Number of Questions
-
-            <input
-              type="number"
-              min="1"
-              max={
-                questions.length || 1
-              }
-              value={count}
-              onChange={(e) =>
-                setCount(
-                  Number(e.target.value)
-                )
-              }
-            />
-
-          </label>
-
-          <fieldset className="blueprint-fieldset">
-            <legend>Topic selection (optional)</legend>
-            {[...new Set(questions.map((q) => q.topic).filter(Boolean))].map((topic) => (
-              <label className="blueprint-choice" key={topic}>
-                <input type="checkbox" checked={selectedTopics.includes(topic)}
-                  onChange={(event) => setSelectedTopics((previous) => event.target.checked
-                    ? [...previous, topic] : previous.filter((item) => item !== topic))} />
-                {topic}
-              </label>
-            ))}
-            {!questions.some((q) => q.topic) && <p className="hint">No explicit Unit, Module, Topic, or Chapter headings were identified in this source.</p>}
-          </fieldset>
-
-          <section className="blueprint-fieldset" aria-live="polite">
-            <strong>Automatic Bloom distribution</strong>
-            {automaticBloomDistribution?.error ? <p className="hint">{automaticBloomDistribution.error}</p> : automaticBloomDistribution ? (
-              <div className="bloom-distribution-preview">
-                {["Remember", "Understand", "Apply", "Analyze", "Evaluate", "Create"].map((level) => (
-                  <span key={level}>{level}: <strong>{automaticBloomDistribution[level] || 0}</strong></span>
-                ))}
-              </div>
-            ) : <p className="hint">Calculating from approved questions and the selected topics…</p>}
-            <label className="blueprint-choice">
-              <input type="checkbox" checked={customizeBloomDistribution} onChange={(event) => {
-                const enabled = event.target.checked;
-                setCustomizeBloomDistribution(enabled);
-                if (enabled && automaticBloomDistribution && !automaticBloomDistribution.error) {
-                  setBloomDistribution(automaticBloomDistribution);
-                }
-              }} />
-              Customize level counts
-            </label>
-            {customizeBloomDistribution && <>
-              <div className="bloom-distribution-preview">
-                {["Remember", "Understand", "Apply", "Analyze", "Evaluate", "Create"].map((level) => (
-                  <label className="blueprint-count" key={level}>{level}
-                    <input type="number" min="0" max={count} value={bloomDistribution[level] ?? 0}
-                      onChange={(event) => setBloomDistribution((previous) => ({ ...previous, [level]: event.target.value }))} />
-                  </label>
-                ))}
-              </div>
-              <p className="hint">Custom counts must total {count}. Only approved questions are eligible.</p>
-            </>}
-          </section>
-          <p className="hint">Only APPROVED questions are eligible. The distribution is calculated from the configured weighted policy and available questions. Unmarked questions are not assigned invented marks.</p>
-
-          <button
-            disabled={!bank || loading}
-            onClick={generate}
-          >
-            {loading
-              ? "Processing..."
-              : "Generate Question Paper"}
-          </button>
-
-        </section>
-
-        {recentPapers.some((item) => item.status === "GENERATED") && (
-          <section className="card">
-            <h2>Saved generated papers</h2>
-            <p className="hint">Generated papers and their blueprints are stored by the backend and can be resumed after a refresh or backend restart.</p>
-            <div className="list">
-              {recentPapers.filter((item) => item.status === "GENERATED").map((item) => (
-                <div className="question-review-row" key={item.paper_id}>
-                  <strong>{item.exam_name}</strong>
-                  <small className="question-metadata">{item.blueprint.number_of_questions} questions · {item.blueprint.topics?.length ? item.blueprint.topics.join(", ") : "All identified topics"} · {item.status}</small>
-                  <button type="button" className="secondary-button" onClick={() => {
-                    setPaper({ paper_id: item.paper_id, exam_name: item.exam_name,
-                      question_count: item.blueprint.number_of_questions, questions: [] });
-                    setSecurity(null);
-                    setStatus("Resumed saved generated paper.");
-                  }}>Resume paper</button>
-                </div>
+        <div className="sx-sidebar-scroll">
+          {navGroups.map((group) => (
+            <div className="sx-nav-group" key={group.caption}>
+              <div className="sx-nav-caption">{group.caption}</div>
+              {group.items.map((item) => (
+                <a
+                  key={item.key}
+                  href={`#${item.key}`}
+                  title={item.label}
+                  className={`sx-nav-item ${activeNav === item.key ? "is-active" : ""}`}
+                  onClick={(e) => { e.preventDefault(); navigateTo(item.key); }}
+                >
+                  {item.icon}
+                  <span className="sx-nav-label">{item.label}</span>
+                </a>
               ))}
             </div>
-          </section>
-        )}
-
-        {showQuestionBank && questions.length > 0 && (
-
-          <section className="card">
-
-            <h2>
-              Questions Found in File
-            </h2>
-
-            <div className="list">
-
-              {questions.map(
-                (q, i) => (
-                  <div className="question-review-row" key={q.id}>
-                    <FormattedQuestion
-                      number={i + 1}
-                      question={{ text: q.text, formatted: q.formatted }}
-                    />
-                    <small className="question-metadata">
-                      {q.topic ? `Topic: ${q.topic} · ` : "Topic: Unspecified · "}
-                      {q.bloom_level ? `Saved Bloom: ${q.bloom_level} · ` : "Saved Bloom: unresolved · "}
-                      {q.classification_status === "HELD" ? `HOLD: ${q.hold_reason || "AI verification required"}` : `${q.classification_status}${q.approval_method ? ` · ${q.approval_method.toLowerCase()} approval` : ""}`}
-                    </small>
-                    {q.explanation && <p><strong>Classifier rationale:</strong> {q.explanation}</p>}
-                    {q.confidence != null && <small className="question-metadata">Suggestion confidence: {Number(q.confidence).toFixed(2)} · verification: {q.verification_status || "not available"}</small>}
-                    {Array.isArray(q.evidence) && q.evidence.length > 0 && <div className="classification-evidence"><strong>Saved classification evidence</strong><ul>{q.evidence.map((item, index) => <li key={index}>{typeof item === "string" ? item : (item?.text || item?.quote || JSON.stringify(item))}</li>)}</ul></div>}
-                    {q.classification_status === "HELD" && (
-                      <div className="manual-question-review">
-                        <strong>Automatic classification pending</strong>
-                        <p className="hint">{q.hold_reason || "AI classification could not be verified. Check the AI configuration and retry."}</p>
-                        <button type="button" className="secondary-button" disabled={loading}
-                          onClick={() => retryQuestionClassification(q)}>Retry AI classification</button>
-                      </div>
-                    )}
-                  </div>
-                )
-              )}
-
-            </div>
-
-          </section>
-        )}
-
-        {paper && (
-
-          <section className="card">
-
-            <h2>
-              3. Generated Question Paper
-            </h2>
-
-            <div className="paper">
-
-              <h3>
-                {paper.exam_name}
-              </h3>
-
-              {user.role === "CONTROLLER" ? (
-                (paper.questions || []).map((q) => (
-                  <div className="question-review-row" key={q.number}>
-                    <FormattedQuestion number={q.number} question={q} />
-                    <small className="question-metadata">
-                      {q.topic ? `Topic: ${q.topic} · ` : "Topic: Unspecified · "}
-                      {q.bloom_level ? `Bloom: ${q.bloom_level}` : "Bloom: not classified"}
-                    </small>
-                  </div>
-                ))
-              ) : (
-                <p className="hint">
-                  The question contents stay hidden in the Master Center. Encrypt and secure this paper, then assign it to the Sub-Center(s) that should access it.
-                </p>
-              )}
-
-            </div>
-
-            {user.role === "CONTROLLER" && (
-              <div className="release-schedule-box">
-                <label>
-                  Release date and time <span className="optional-tag">(optional)</span>
-                  <input
-                    type="datetime-local"
-                    min={new Date(
-                      Date.now() + 60000 - new Date().getTimezoneOffset() * 60000
-                    ).toISOString().slice(0, 16)}
-                    value={releaseAt}
-                    onChange={(event) => setReleaseAt(event.target.value)}
-                    disabled={Boolean(security)}
-                  />
-                </label>
-                <p className="hint">
-                  Leave blank for immediate access. The server enforces any scheduled release time.
-                </p>
-              </div>
-            )}
-
-            <div className="button-row">
-
-              {user.role === "CONTROLLER" && (
-                <button
-                  disabled={loading}
-                  onClick={pdf}
-                >
-                  Generate PDF
-                </button>
-              )}
-
-              <button
-                disabled={loading || (user.role === "MASTER_CENTER" && Boolean(security))}
-                onClick={securePaper}
-              >
-                {user.role === "MASTER_CENTER" ? "Encrypt & Secure Paper" : "Encrypt & Secure Store"}
-              </button>
-
-            </div>
-
-            {security && (
-
-              <div className="security-panel">
-
-                <h3>
-                  Security Processing Complete
-                </h3>
-
-                <p>
-                  <b>Encryption:</b>{" "}
-                  {security.encryption_algorithm}
-                </p>
-
-                <p>
-                  <b>Encrypted package SHA-256:</b>{" "}
-                  {security.hash}
-                </p>
-
-                <p><b>Original PDF SHA-256:</b> {security.pdf_sha256_hash}</p>
-                <p><b>Original PDF Keccak-256:</b> {security.pdf_keccak256_hash}</p>
-
-                <p>
-                  <b>Signature:</b>{" "}
-                  {security.signature_algorithm}
-                </p>
-
-                <p>
-                  <b>Storage:</b>{" "}
-                  {security.storage}
-                </p>
-
-                <p>
-                  <b>Metadata:</b>{" "}
-                  {security.metadata}
-                </p>
-
-                {user.role === "MASTER_CENTER" ? (
-                  <p className="hint">Choose one or more registered Sub-Centers in the release controls below.</p>
-                ) : (
-                  <p>
-                    <b>Release:</b>{" "}
-                    {security.release_at
-                      ? new Date(security.release_at).toLocaleString()
-                      : "Available immediately"}
-                  </p>
-                )}
-
-                {user.role === "CONTROLLER" && paperShareLink && (
-                  <div className="share-link-box">
-                    <div className="share-link-title">Share secure paper access</div>
-                    <p className="share-link-desc">
-                      Anyone with this private link can download the paper after its release time.
-                      Keep the link private; the server enforces the schedule.
-                    </p>
-                    <div className="share-link-row">
-                      <a className="share-link-href" href={paperShareLink} target="_blank" rel="noreferrer">
-                        {paperShareLink}
-                      </a>
-                      <button
-                        className="btn-copy"
-                        onClick={async () => {
-                          try {
-                            await navigator.clipboard.writeText(paperShareLink);
-                            setStatus("Secure paper link copied.");
-                          } catch {
-                            setStatus("Clipboard unavailable. Copy the link shown above.");
-                          }
-                        }}
-                      >
-                        Copy Link
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                <div className="button-row">
-
-                  <button
-                    disabled={loading}
-                    onClick={verifyPaper}
-                  >
-                    Verify Integrity
-                  </button>
-
-                  {user.role === "CONTROLLER" && (
-                    <button
-                      disabled={loading}
-                      onClick={secureDownload}
-                    >
-                      Secure Download
-                    </button>
-                  )}
-
-                </div>
-
-              </div>
-            )}
-
-          </section>
-        )}
-
-        {user.role === "MASTER_CENTER" && (
-          <MasterCenterPanel user={user} paperRefreshKey={security?.paper_id} />
-        )}
-
-      </main>
-
-      {status && (
-
-        <div className="status">
-          {status}
+          ))}
         </div>
 
+        <div className="sx-sidebar-footer">
+          <Avatar name={user.username} size="sm" />
+          <span className="sx-sidebar-user-copy">
+            <strong>{user.username}</strong>
+            <small>{roleLabel(user.role)}</small>
+          </span>
+        </div>
+      </aside>
+
+      {mobileNavOpen && (
+        <button type="button" className="sx-scrim" aria-label="Close navigation" onClick={() => setMobileNavOpen(false)} />
       )}
 
+      <div className="sx-main-area">
+        <header className="sx-topbar">
+          <div className="sx-topbar-left">
+            <button
+              type="button"
+              className="sx-icon-btn sx-desktop-collapse-btn"
+              aria-label={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+              title={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+              onClick={() => setSidebarCollapsed((v) => !v)}
+            >
+              <IconPanelLeft size={17} />
+            </button>
+            <button
+              type="button"
+              className="sx-icon-btn sx-mobile-menu-btn"
+              aria-label="Open navigation"
+              onClick={() => setMobileNavOpen(true)}
+            >
+              <IconMenu size={18} />
+            </button>
+            <nav className="sx-breadcrumbs" aria-label="Breadcrumb">
+              <span>SURAKSH</span>
+              <span className="sx-crumb-sep"><IconChevronRight size={14} /></span>
+              <span>{currentMeta.group}</span>
+              <span className="sx-crumb-sep"><IconChevronRight size={14} /></span>
+              <strong>{currentMeta.label}</strong>
+            </nav>
+          </div>
+
+          <div className="sx-topbar-right">
+            <form
+              className="sx-global-search"
+              onSubmit={(e) => {
+                e.preventDefault();
+                setLibraryBankId("");
+                setLibrarySearch(globalSearch);
+                navigateTo("library");
+              }}
+            >
+              <IconSearch size={14} />
+              <input
+                type="search"
+                placeholder="Search questions…"
+                value={globalSearch}
+                onChange={(e) => setGlobalSearch(e.target.value)}
+                aria-label="Search questions"
+              />
+            </form>
+
+            <Dropdown
+              open={profileOpen}
+              setOpen={setProfileOpen}
+              trigger={
+                <button
+                  type="button"
+                  className="sx-profile-trigger"
+                  onClick={() => setProfileOpen((v) => !v)}
+                  aria-expanded={profileOpen}
+                >
+                  <Avatar name={user.username} size="sm" />
+                  <span className="sx-profile-meta">
+                    <strong>{user.username}</strong>
+                    <span>{roleLabel(user.role)}</span>
+                  </span>
+                  <IconChevronDown size={14} style={{ color: "var(--text-muted)" }} />
+                </button>
+              }
+            >
+              <div className="sx-dropdown-meta">
+                <strong>{user.username}</strong>
+                <span>{roleLabel(user.role)}{user.center_name ? ` · ${user.center_name}` : ""}</span>
+              </div>
+              <div className="sx-dropdown-divider" />
+              {isAdmin && (
+                <button
+                  type="button"
+                  className="sx-dropdown-item"
+                  onClick={() => { setProfileOpen(false); navigateTo("settings"); }}
+                >
+                  <IconSettings size={15} />
+                  Settings
+                </button>
+              )}
+              <button
+                type="button"
+                className="sx-dropdown-item is-danger"
+                onClick={() => { setProfileOpen(false); logout(); }}
+              >
+                <IconLogOut size={15} />
+                Sign out
+              </button>
+            </Dropdown>
+          </div>
+        </header>
+
+        <main className="sx-content">
+          <div key={activeNav} className="sx-route-stage">
+          <Suspense fallback={<Card><LoadingState rows={4} label="Loading view" /></Card>}>
+          {activeNav === "dashboard" && (
+            <DashboardView
+              api={API}
+              user={user}
+              initialSummary={dashboardSummaryCache}
+              onSummaryLoaded={setDashboardSummaryCache}
+              onNavigate={navigateTo}
+              onSelectBank={(bid) => { setLibraryBankId(bid); setLibrarySearch(""); navigateTo("library"); }}
+              onResumePaper={resumePaper}
+            />
+          )}
+
+          {activeNav === "upload" && (
+            <UploadDocumentsView
+              api={API}
+              canDelete={user.role === "MASTER_CENTER"}
+              onNotify={notify}
+              onUploaded={(data) => {
+                setBank(data);
+                setSelectedBankId(data.bank_id);
+                setQuestions(data.questions || []);
+                setPaperListRevision((v) => v + 1);
+              }}
+              onOpenBank={(bid) => selectBankById(bid, "banks")}
+              onCreatePaper={(bid) => selectBankById(bid, "create-paper")}
+              onBankDeleted={(bid) => {
+                if (bank?.bank_id === bid) {
+                  setBank(null);
+                  setSelectedBankId("ALL");
+                  setQuestions([]);
+                }
+                setPaperListRevision((v) => v + 1);
+              }}
+            />
+          )}
+
+          {activeNav === "banks" && (
+            <div className="sx-view">
+              <PageHeader
+                eyebrow="QUESTION BANK"
+                title="Question Banks"
+                subtitle="Inspect uploaded question banks, review extracted questions, or launch paper creation."
+                actions={
+                  <Button variant="primary" icon={<IconUpload size={15} />} onClick={() => navigateTo("upload")}>
+                    Upload Document
+                  </Button>
+                }
+              />
+              <QuestionBankStatus
+                canDelete={user.role === "MASTER_CENTER"}
+                refreshToken={paperListRevision}
+                onNotify={notify}
+                onNavigateUpload={() => navigateTo("upload")}
+                onBankDeleted={(deletedBankId) => {
+                  if (bank?.bank_id === deletedBankId) {
+                    setBank(null);
+                    setSelectedBankId("ALL");
+                    setQuestions([]);
+                    setSelectedTopics([]);
+                    setPaper(null);
+                  }
+                  setPaperListRevision((v) => v + 1);
+                }}
+                onSelectBank={(selected) => selectBankById(selected.bank_id, "create-paper")}
+              />
+            </div>
+          )}
+
+          {activeNav === "library" && (
+            <QuestionLibraryView
+              api={API}
+              user={user}
+              initialBankId={libraryBankId}
+              initialSearch={librarySearch}
+              onNotify={notify}
+            />
+          )}
+
+          {activeNav === "create-paper" && (
+            <div className="sx-view">
+              <PageHeader
+                eyebrow="QUESTION PAPERS"
+                title="Create Question Paper"
+                subtitle="Configure your examination blueprint and assemble a clean, duplicate-free paper from stored questions."
+              />
+
+              <div className="sx-studio-grid">
+                <Card className="sx-animate-in">
+                  <CardHeader
+                    title="Paper Configuration"
+                    subtitle="Every generated question comes verbatim from your encrypted question banks"
+                  />
+                  <div className="sx-form-stack">
+                    <div className="sx-form-row-2">
+                      <Field label="Paper Title">
+                        <Input
+                          value={name}
+                          onChange={(e) => setName(e.target.value)}
+                          placeholder="e.g., Semester Midterm Examination"
+                        />
+                      </Field>
+                      <Field label="Required Questions">
+                        <Input
+                          type="number"
+                          min={1}
+                          max={500}
+                          value={count}
+                          onChange={(e) => { setCount(Number(e.target.value)); setShortageInfo(null); }}
+                        />
+                      </Field>
+                    </div>
+
+                    <Field label="Source Question Bank" hint="Select a specific uploaded bank or pool questions from all authorized banks.">
+                      <Select value={selectedBankId} onChange={(e) => selectBankById(e.target.value, null)}>
+                        <option value="ALL">All available question banks</option>
+                        {allBanks.map((b) => (
+                          <option key={b.bank_id} value={b.bank_id}>
+                            {b.filename} ({b.question_count} questions)
+                          </option>
+                        ))}
+                      </Select>
+                    </Field>
+
+                    {(availability?.topics || []).length > 0 && (
+                      <Field label="Subject / Topic Filter" optional hint="Leave unselected to draw from all available topics.">
+                        <div className="sx-topic-chips">
+                          {availability.topics.map((topic) => {
+                            const active = selectedTopics.includes(topic);
+                            return (
+                              <button
+                                key={topic}
+                                type="button"
+                                className={`sx-chip ${active ? "is-selected" : ""}`}
+                                onClick={() => {
+                                  setShortageInfo(null);
+                                  setSelectedTopics((prev) =>
+                                    prev.includes(topic) ? prev.filter((t) => t !== topic) : [...prev, topic]
+                                  );
+                                }}
+                              >
+                                {topic}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </Field>
+                    )}
+
+                    {selectedBankId !== "ALL" && questions.length > 0 && (
+                      <details className="sx-picker-details">
+                        <summary>
+                          Manually choose specific questions ({selectedQuestionIds.length} selected)
+                        </summary>
+                        <div className="sx-picker-list">
+                          {questions
+                            .filter((q) => !selectedTopics.length || selectedTopics.includes(q.topic))
+                            .map((q) => (
+                              <label key={q.question_id} className="sx-pick-row">
+                                <input
+                                  type="checkbox"
+                                  checked={selectedQuestionIds.includes(q.question_id)}
+                                  onChange={(e) =>
+                                    setSelectedQuestionIds((prev) =>
+                                      e.target.checked ? [...prev, q.question_id] : prev.filter((id) => id !== q.question_id)
+                                    )
+                                  }
+                                />
+                                <span>
+                                  <strong>Q{q.source_number}.</strong> {q.text.slice(0, 140)}{q.text.length > 140 ? "…" : ""}
+                                </span>
+                              </label>
+                            ))}
+                        </div>
+                      </details>
+                    )}
+
+                    {shortageInfo && (
+                      <AlertBanner
+                        variant="warning"
+                        title="Insufficient matching questions"
+                        actions={
+                          shortageInfo.available > 0 && (
+                            <Button size="sm" variant="primary" disabled={loading} onClick={() => generate({ allowPartial: true })}>
+                              Generate {shortageInfo.available}-question paper
+                            </Button>
+                          )
+                        }
+                      >
+                        {shortageInfo.message}
+                      </AlertBanner>
+                    )}
+
+                    <div className="sx-row" style={{ paddingTop: 6 }}>
+                      <Button
+                        variant="primary"
+                        size="lg"
+                        icon={<IconFilePlus size={16} />}
+                        loading={loading}
+                        disabled={availability && availableCount === 0}
+                        onClick={() => generate()}
+                      >
+                        Generate Question Paper
+                      </Button>
+                    </div>
+                  </div>
+                </Card>
+
+                <Card className="sx-studio-summary sx-animate-in" style={{ animationDelay: "80ms" }}>
+                  <CardHeader title="Paper Summary" subtitle="Live availability check" />
+                  <div className="sx-summary-rows" style={{ marginTop: 0, paddingTop: 0, borderTop: "none" }}>
+                    <div className="sx-summary-kv">
+                      <span>Title</span>
+                      <strong>{name.trim() || "Question Paper"}</strong>
+                    </div>
+                    <div className="sx-summary-kv">
+                      <span>Source</span>
+                      <strong>{selectedBankMeta ? selectedBankMeta.filename : "All banks"}</strong>
+                    </div>
+                    <div className="sx-summary-kv">
+                      <span>Topics</span>
+                      <strong>{selectedTopics.length ? selectedTopics.join(", ") : "All topics"}</strong>
+                    </div>
+                    <div className="sx-summary-kv">
+                      <span>Requested</span>
+                      <strong>{Number(count) || 0} question{Number(count) === 1 ? "" : "s"}</strong>
+                    </div>
+                    <div className="sx-summary-kv">
+                      <span>Available</span>
+                      <strong style={{ color: isOver ? "var(--warning-text)" : "var(--success-text)" }}>
+                        {availability ? availableCount : "…"}
+                      </strong>
+                    </div>
+                  </div>
+
+                  <div className="sx-availability-meter">
+                    <div className="sx-availability-meter-top">
+                      <span>Pool utilization</span>
+                      <strong>{availableCount > 0 ? `${Math.min(Number(count) || 0, availableCount)} / ${availableCount}` : "0 / 0"}</strong>
+                    </div>
+                    <div className="sx-progress-track">
+                      <div
+                        className="sx-progress-fill"
+                        style={{
+                          width: `${requestRatio}%`,
+                          background: isOver ? "#D97706" : undefined,
+                        }}
+                      />
+                    </div>
+                    {(availability?.skipped_unreadable_banks || 0) > 0 && (
+                      <span className="sx-field-hint">
+                        {availability.skipped_unreadable_banks} legacy bank(s) skipped due to key mismatch.
+                      </span>
+                    )}
+                  </div>
+                </Card>
+              </div>
+            </div>
+          )}
+
+          {(activeNav === "generated-papers" || activeNav === "paper-history") && (
+            <div className="sx-view">
+              <PageHeader
+                eyebrow="QUESTION PAPERS"
+                title={activeNav === "generated-papers" ? "Generated Papers" : "Paper History"}
+                subtitle="Preview authentic examination paper formatting, download PDFs, and encrypt papers for distribution."
+                actions={
+                  <Button variant="primary" icon={<IconFilePlus size={15} />} onClick={() => navigateTo("create-paper")}>
+                    Create Question Paper
+                  </Button>
+                }
+              />
+
+              {paper && activeNav === "generated-papers" && (
+                <Card className="sx-animate-in">
+                  <div className="sx-paper-toolbar">
+                    <div>
+                      <div className="sx-row" style={{ gap: 10 }}>
+                        <h2 style={{ fontSize: 18, fontWeight: 600, color: "var(--navy-900)" }}>{paper.exam_name}</h2>
+                        <Badge variant="info">{paper.question_count} questions</Badge>
+                        {security && <Badge variant="success" dot>Encrypted</Badge>}
+                      </div>
+                      <p className="sx-muted" style={{ marginTop: 3 }}>
+                        Paper ID: <span className="sx-mono">{paper.paper_id}</span>
+                      </p>
+                    </div>
+                    <div className="sx-row">
+                      {user.role === "CONTROLLER" && (
+                        <Button variant="primary" icon={<IconDownload size={15} />} loading={loading} onClick={pdf}>
+                          Download PDF
+                        </Button>
+                      )}
+                      <Button
+                        variant={user.role === "CONTROLLER" ? "secondary" : "primary"}
+                        icon={<IconLock size={15} />}
+                        loading={loading}
+                        disabled={user.role === "MASTER_CENTER" && Boolean(security)}
+                        onClick={securePaper}
+                      >
+                        {user.role === "MASTER_CENTER" ? "Encrypt & Secure" : "Encrypt & Store"}
+                      </Button>
+                    </div>
+                  </div>
+
+                  {user.role === "CONTROLLER" && !security && (
+                    <div style={{ maxWidth: 320, marginBottom: 20 }}>
+                      <Field label="Scheduled release time" optional hint="Set a future date/time to time-lock downloads.">
+                        <Input
+                          type="datetime-local"
+                          min={new Date(Date.now() + 60000 - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 16)}
+                          value={releaseAt}
+                          onChange={(e) => setReleaseAt(e.target.value)}
+                        />
+                      </Field>
+                    </div>
+                  )}
+
+                  {user.role === "CONTROLLER" ? (
+                    <div className="sx-paper-sheet-wrap">
+                      <article className="sx-paper-sheet">
+                        <header className="sx-paper-header">
+                          <div className="sx-paper-inst">Suraksh Institutional Examination</div>
+                          <h3 className="sx-paper-title">{paper.exam_name}</h3>
+                          <div className="sx-paper-meta-strip">
+                            <span>Subject: {paper.topics?.length ? paper.topics.join(", ") : "General"}</span>
+                            <span>Total Questions: {paper.question_count}</span>
+                            <span>Date: {formatDate(paper.created_at || new Date().toISOString())}</span>
+                          </div>
+                        </header>
+                        <div>
+                          {(paper.questions || []).map((q) => (
+                            <PaperQuestionRow key={q.number} number={q.number} question={q} />
+                          ))}
+                        </div>
+                        <footer className="sx-paper-footer-line">End of Question Paper</footer>
+                      </article>
+                    </div>
+                  ) : (
+                    <div className="sx-blind-box">
+                      <IconLock size={26} style={{ color: "var(--royal-600)" }} />
+                      <strong>Blind Security Mode Active</strong>
+                      <p>
+                        Question text stays sealed inside the Master Center view. Encrypt and secure this paper,
+                        then schedule its release under Administration → Examination Centers.
+                      </p>
+                    </div>
+                  )}
+
+                  {security && (
+                    <div className="sx-security-card">
+                      <h3><IconKey size={16} /> Cryptographic Sealing Complete</h3>
+                      <div className="sx-hash-grid">
+                        <div><span>Encryption</span><code>{security.encryption_algorithm}</code></div>
+                        <div><span>Signature</span><code>{security.signature_algorithm}</code></div>
+                        <div><span>Encrypted Package SHA-256</span><code>{security.hash}</code></div>
+                        <div><span>Original PDF SHA-256</span><code>{security.pdf_sha256_hash}</code></div>
+                        <div><span>Storage Location</span><code>{security.storage}</code></div>
+                      </div>
+                      {user.role === "CONTROLLER" && paperShareLink && (
+                        <div className="sx-share-box">
+                          <div className="sx-share-box-label">Time-locked share link</div>
+                          <div className="sx-share-row">
+                            <a href={paperShareLink} target="_blank" rel="noreferrer">{paperShareLink}</a>
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              icon={<IconCopy size={13} />}
+                              onClick={async () => {
+                                try {
+                                  await navigator.clipboard.writeText(paperShareLink);
+                                  notify("Share link copied to clipboard.", "success");
+                                } catch {
+                                  notify("Clipboard unavailable.", "error");
+                                }
+                              }}
+                            >
+                              Copy
+                            </Button>
+                          </div>
+                        </div>
+                      )}
+                      <div className="sx-row" style={{ marginTop: 14 }}>
+                        <Button size="sm" variant="secondary" icon={<IconShield size={14} />} loading={loading} onClick={verifyPaper}>
+                          Verify Integrity
+                        </Button>
+                        {user.role === "CONTROLLER" && (
+                          <Button size="sm" variant="primary" icon={<IconDownload size={14} />} onClick={secureDownload}>
+                            Secure Download
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </Card>
+              )}
+
+              <Card padded={false} className="sx-animate-in">
+                <div style={{ padding: "20px 24px 0" }}>
+                  <CardHeader
+                    title={activeNav === "paper-history" ? "All Saved Papers" : "Recent Papers"}
+                    subtitle={`${recentPapers.length} generated paper${recentPapers.length === 1 ? "" : "s"}`}
+                  />
+                </div>
+                {recentPapers.length === 0 ? (
+                  <EmptyState
+                    icon={<IconFileText size={22} />}
+                    title="No papers generated yet"
+                    description="Create your first question paper to preview, download, and manage its history here."
+                    action={
+                      <Button variant="primary" icon={<IconFilePlus size={15} />} onClick={() => navigateTo("create-paper")}>
+                        Create Question Paper
+                      </Button>
+                    }
+                  />
+                ) : (
+                  <div className="sx-table-wrap is-flush">
+                    <table className="sx-table">
+                      <thead>
+                        <tr>
+                          <th>Title</th>
+                          <th>Subject / Topics</th>
+                          <th>Questions</th>
+                          <th>Created</th>
+                          <th>Status</th>
+                          <th style={{ textAlign: "right" }}>Action</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {recentPapers.map((item) => (
+                          <tr key={item.paper_id}>
+                            <td>
+                              <div className="sx-cell-title">
+                                <strong>{item.exam_name}</strong>
+                                <small>{item.paper_id.slice(0, 12)}</small>
+                              </div>
+                            </td>
+                            <td className="sx-muted">
+                              {item.blueprint?.topics?.length ? item.blueprint.topics.join(", ") : "All topics"}
+                            </td>
+                            <td className="sx-num">{item.blueprint?.number_of_questions ?? "—"}</td>
+                            <td className="sx-muted">{formatDate(item.created_at)}</td>
+                            <td>
+                              <Badge variant={item.status === "SECURED" ? "success" : "neutral"} dot>
+                                {item.status}
+                              </Badge>
+                            </td>
+                            <td>
+                              <div className="sx-cell-actions">
+                                <Button size="sm" variant="secondary" icon={<IconEye size={14} />} onClick={() => resumePaper(item)}>
+                                  {user.role === "CONTROLLER" ? "Preview" : "Open"}
+                                </Button>
+                              </div>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </Card>
+            </div>
+          )}
+
+          {activeNav === "centers" && isAdmin && (
+            <MasterCenterPanel user={user} paperRefreshKey={security?.paper_id} mode="centers" onNotify={notify} />
+          )}
+
+          {activeNav === "audit" && isAdmin && (
+            <MasterCenterPanel user={user} paperRefreshKey={security?.paper_id} mode="audit" onNotify={notify} />
+          )}
+
+          {activeNav === "users" && isAdmin && (
+            <UserManagementView api={API} user={user} onNotify={notify} />
+          )}
+
+          {activeNav === "settings" && isAdmin && (
+            <SettingsView api={API} user={user} />
+          )}
+          </Suspense>
+          </div>
+        </main>
+      </div>
+
+      <Toast toast={toast} onDismiss={() => setToast(null)} />
     </div>
   );
 }
 
-// ============================================================
-// REACT START
-// ============================================================
-
-createRoot(
-  document.getElementById("root")
-).render(
+createRoot(document.getElementById("root")).render(
   sharedPaperId && sharedToken
     ? <PaperReleasePage paperId={sharedPaperId} shareToken={sharedToken} />
     : <App />

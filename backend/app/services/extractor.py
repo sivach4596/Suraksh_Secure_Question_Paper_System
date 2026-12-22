@@ -222,7 +222,7 @@ def extract_questions_with_diagnostics_from_bytes(data: bytes, filename: str):
         "duplicates": duplicates,
         "ocr_required_pages": [page["page"] for page in pages if page["ocr_required"]],
         "pages": pages,
-        "limitations": ["Visual content, equations, tables, and column reading order require faculty review."],
+        "limitations": ["Visual content, equations, tables, and column reading order may not be represented in extracted text."],
     }
     return raw, questions, report
 

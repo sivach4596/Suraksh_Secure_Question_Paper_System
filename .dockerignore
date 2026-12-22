@@ -1,0 +1,16 @@
+.git
+.venv
+backend/.venv
+backend/venv
+backend/venv_py314
+backend/models
+backend/storage
+backend/storage_dev
+frontend/node_modules
+frontend/dist
+node_modules
+**/__pycache__
+*.pyc
+.env
+.env.development
+*.log

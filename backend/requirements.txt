@@ -12,3 +12,7 @@ bcrypt
 psycopg[binary]
 httpx
 PyJWT
+torch>=2.2,<3.0
+transformers>=4.45,<5.0
+safetensors>=0.4
+huggingface-hub>=0.25

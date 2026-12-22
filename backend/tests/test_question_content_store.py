@@ -55,10 +55,8 @@ class Connection:
         self.queries.append(sql)
         if "SELECT bank_id, owner_center_id" in sql:
             return Result(one=self.bank_row)
-        if "SELECT question_id, ordinal" in sql:
+        if "FROM question_bank_questions" in sql:
             return Result(many=[self.question_row])
-        if "FROM question_classification_attempts" in sql:
-            return Result(many=[])
         raise AssertionError("Unexpected database query")
 
 
@@ -75,7 +73,7 @@ class PaperConnection:
     def execute(self, sql, _params=None):
         self.queries.append(sql)
         if "FROM generated_papers WHERE paper_id" in sql:
-            return Result(one=("paper-1", "bank-1", 12, "Exam", {}, ["q-1"], "GENERATED", {}))
+            return Result(one=("paper-1", "bank-1", 12, "Exam", {}, ["q-1"], "GENERATED", {}, None))
         if "FROM question_bank_questions q" in sql:
             return Result(many=[])
         raise AssertionError("Unexpected generated-paper query")
@@ -91,22 +89,34 @@ class QuestionContentStoreTests(unittest.TestCase):
         content = {
             "text": "Explain how evaporation works.",
             "formatted": {"question": "Explain how evaporation works.", "options": []},
-            "unit": "Water cycle", "marks": 5,
+            "unit": "Water cycle",
+            "marks": 5,
             "source_reference": {"ordinal": 1, "source_number": 1, "kind": "page", "location": 1},
-            "confidence": 0.97, "confidence_scores": {"Understand": 0.97},
-            "explanation": "The question requires an explanation.",
-            "evidence": ["Explain how evaporation works"],
-            "verification_confidence": 0.96,
-            "validation_result": {"decision": "APPROVED"},
-            "hold_reason": None, "classifier_model": "test-model", "verifier_model": "test-verifier",
         }
         self.ciphertext, self.metadata = self.crypto.encrypt_database_content(content, record_id)
-        self.bank_row = (self.bank_id, 12, "bank.pdf", "local://bucket/source.enc", "a" * 64,
-                         None, "COMPLETE", 1, 1, 0, None)
+        self.bank_row = (
+            self.bank_id,
+            12,
+            "bank.pdf",
+            "local://bucket/source.enc",
+            "a" * 64,
+            None,
+            "COMPLETE",
+            1,
+            None,
+        )
         self.question_row = (
-            self.question_id, 1, 1, {}, "", {}, None, None, "Water cycle", "CLASSIFIED", 0.97,
-            "APPROVED", "Understand", None, {}, None, [], "AGREED", "Understand", None, {}, None,
-            None, None, self.ciphertext, self.metadata, None,
+            self.question_id,
+            1,
+            1,
+            {},
+            "",
+            {},
+            None,
+            None,
+            "Water cycle",
+            self.ciphertext,
+            self.metadata,
         )
 
     def tearDown(self):
@@ -126,7 +136,7 @@ class QuestionContentStoreTests(unittest.TestCase):
         self.assertEqual(len(conn.queries), 1)
         self.assertIn("SELECT bank_id, owner_center_id", conn.queries[0])
 
-    def test_authorized_read_decrypts_question_but_keeps_bloom_and_topic_metadata(self):
+    def test_authorized_read_decrypts_question_without_ai_classification_fields(self):
         conn = Connection(self.bank_row, self.question_row)
         store = QuestionBankStore(dsn="local-test", content_crypto=self.crypto)
         with patch("app.services.question_bank_store._connect", return_value=conn):
@@ -135,9 +145,9 @@ class QuestionContentStoreTests(unittest.TestCase):
         self.assertEqual(question["text"], "Explain how evaporation works.")
         self.assertEqual(question["formatted"]["options"], [])
         self.assertEqual(question["marks"], 5.0)
-        self.assertEqual(question["bloom_level"], "Understand")
         self.assertEqual(question["topic"], "Water cycle")
-        self.assertEqual(question["classification_status"], "APPROVED")
+        self.assertNotIn("bloom_level", question)
+        self.assertNotIn("classification_status", question)
 
     def test_generated_paper_center_authorization_precedes_question_decryption(self):
         conn = PaperConnection()

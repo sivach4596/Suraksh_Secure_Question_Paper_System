@@ -304,6 +304,99 @@ def ensure_question_bank_schema():
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS question_classification_attempts_question_idx ON question_classification_attempts(question_id, attempt_id)"
             )
+            conn.execute(
+                """
+                DO $$
+                DECLARE
+                    condef TEXT;
+                BEGIN
+                    SELECT pg_get_constraintdef(oid) INTO condef
+                    FROM pg_constraint
+                    WHERE conrelid = 'question_bank_questions'::regclass
+                      AND conname = 'question_bank_questions_classification_status_check';
+                    IF condef IS NULL OR condef NOT LIKE '%RETRY_PENDING%' OR condef NOT LIKE '%FAILED%' THEN
+                        IF condef IS NOT NULL THEN
+                            ALTER TABLE question_bank_questions
+                                DROP CONSTRAINT question_bank_questions_classification_status_check;
+                        END IF;
+                        ALTER TABLE question_bank_questions
+                            ADD CONSTRAINT question_bank_questions_classification_status_check
+                            CHECK (classification_status IN (
+                                'PENDING', 'CLASSIFYING', 'RETRY_PENDING', 'CLASSIFIED',
+                                'VERIFIED', 'APPROVED', 'HELD', 'FAILED'
+                            ));
+                    END IF;
+                END $$;
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS question_classification_jobs (
+                    question_id TEXT PRIMARY KEY REFERENCES question_bank_questions(question_id) ON DELETE CASCADE,
+                    bank_id TEXT NOT NULL REFERENCES question_banks(bank_id) ON DELETE CASCADE,
+                    status TEXT NOT NULL DEFAULT 'PENDING'
+                        CHECK (status IN ('PENDING', 'RUNNING', 'RETRY', 'QUOTA_WAIT', 'FAILED', 'COMPLETE')),
+                    attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+                    max_attempts INTEGER NOT NULL DEFAULT 8 CHECK (max_attempts >= 1),
+                    next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    lease_until TIMESTAMPTZ,
+                    waiting_for_quota BOOLEAN NOT NULL DEFAULT FALSE,
+                    failure_category TEXT,
+                    provider TEXT NOT NULL DEFAULT 'groq',
+                    model_name TEXT,
+                    last_error TEXT,
+                    started_at TIMESTAMPTZ,
+                    completed_at TIMESTAMPTZ,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                )
+                """
+            )
+            conn.execute("ALTER TABLE question_classification_jobs ADD COLUMN IF NOT EXISTS max_attempts INTEGER NOT NULL DEFAULT 8")
+            conn.execute("ALTER TABLE question_classification_jobs ADD COLUMN IF NOT EXISTS waiting_for_quota BOOLEAN NOT NULL DEFAULT FALSE")
+            conn.execute("ALTER TABLE question_classification_jobs ADD COLUMN IF NOT EXISTS failure_category TEXT")
+            conn.execute("ALTER TABLE question_classification_jobs ADD COLUMN IF NOT EXISTS provider TEXT NOT NULL DEFAULT 'groq'")
+            conn.execute("ALTER TABLE question_classification_jobs ADD COLUMN IF NOT EXISTS model_name TEXT")
+            conn.execute("ALTER TABLE question_classification_jobs ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ")
+            conn.execute("ALTER TABLE question_classification_jobs ADD COLUMN IF NOT EXISTS completed_at TIMESTAMPTZ")
+            conn.execute(
+                """
+                DO $$
+                DECLARE
+                    condef TEXT;
+                BEGIN
+                    SELECT pg_get_constraintdef(oid) INTO condef
+                    FROM pg_constraint
+                    WHERE conrelid = 'question_classification_jobs'::regclass
+                      AND conname = 'question_classification_jobs_status_check';
+                    IF condef IS NULL OR condef NOT LIKE '%QUOTA_WAIT%' OR condef NOT LIKE '%FAILED%' THEN
+                        IF condef IS NOT NULL THEN
+                            ALTER TABLE question_classification_jobs
+                                DROP CONSTRAINT question_classification_jobs_status_check;
+                        END IF;
+                        ALTER TABLE question_classification_jobs
+                            ADD CONSTRAINT question_classification_jobs_status_check
+                            CHECK (status IN ('PENDING', 'RUNNING', 'RETRY', 'QUOTA_WAIT', 'FAILED', 'COMPLETE'));
+                    END IF;
+                END $$;
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS question_classification_jobs_ready_idx "
+                "ON question_classification_jobs(status, next_attempt_at, created_at)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS question_classification_jobs_bank_status_idx "
+                "ON question_classification_jobs(bank_id, status)"
+            )
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS question_classification_worker_leases (
+                    worker_key TEXT PRIMARY KEY,
+                    owner_token TEXT,
+                    lease_until TIMESTAMPTZ,
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                )"""
+            )
             conn.commit()
 
         _question_bank_schema_ready = True

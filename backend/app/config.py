@@ -3,11 +3,14 @@ import os
 from typing import Literal
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from pydantic import Field, field_validator
+from dotenv import dotenv_values, load_dotenv
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
-BASE_DIR = Path(__file__).resolve().parent.parent
+BACKEND_DIR = Path(__file__).resolve().parent.parent
+PROJECT_ROOT = BACKEND_DIR.parent
+DEV_ENV_FILE = BACKEND_DIR / ".env.development"
+PROD_ENV_FILE = BACKEND_DIR / ".env"
 
 
 def validate_development_database_url(database_url: str) -> str:
@@ -31,18 +34,28 @@ def validate_development_database_url(database_url: str) -> str:
     return database_url
 
 
-# APP_ENV must be set in the process environment to select the isolated local
-# settings file. The existing backend/.env remains the production configuration.
-_requested_environment = os.environ.get("APP_ENV", "production").strip().lower()
-_settings_env_file = BASE_DIR / (
-    ".env.development" if _requested_environment == "development" else ".env"
-)
+def _resolve_settings_env_file() -> tuple[str, Path]:
+    """Resolve the active env file deterministically from absolute paths."""
+    explicit_env = os.environ.get("APP_ENV")
+    if explicit_env is not None and explicit_env.strip():
+        env_name = explicit_env.strip().lower()
+        return env_name, (DEV_ENV_FILE if env_name == "development" else PROD_ENV_FILE)
+    if DEV_ENV_FILE.exists():
+        dev_values = dotenv_values(DEV_ENV_FILE)
+        if str(dev_values.get("APP_ENV") or "").strip().lower() == "development":
+            return "development", DEV_ENV_FILE
+    return "production", PROD_ENV_FILE
+
+
+_requested_environment, _settings_env_file = _resolve_settings_env_file()
+if _settings_env_file.exists():
+    load_dotenv(dotenv_path=_settings_env_file, override=False)
 
 
 class Settings(BaseSettings):
     app_env: Literal["development", "production"] = "production"
     storage_dir: str = "./storage"
-    cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
+    cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173,http://localhost:5174,http://127.0.0.1:5174"
 
     supabase_url: str | None = None
     supabase_key: str | None = None
@@ -61,39 +74,30 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "HS256"
     jwt_expire_minutes: int = 60
 
-    gemini_api_key: str | None = None
-    gemini_model: str = "gemini-3.8-flash"
-    gemini_verifier_model: str = "gemini-3.6-flash"
-    gemini_fallback_model: str | None = None
-    gemini_timeout_seconds: int = 45
-    gemini_connect_timeout_seconds: float = 8.0
-    gemini_readiness_timeout_seconds: float = 15.0
-    gemini_readiness_total_deadline_seconds: float = 20.0
-    gemini_readiness_cache_seconds: float = 15.0
-    gemini_request_retries: int = 1
-    gemini_max_attempts: int = 3
-    gemini_total_request_deadline_seconds: float = 60.0
-    gemini_circuit_failure_threshold: int = 3
-    gemini_circuit_cooldown_seconds: float = 30.0
-    gemini_circuit_max_cooldown_seconds: float = 300.0
-    bloom_confidence_threshold: float = 0.78
-    bloom_min_confidence_margin: float = 0.15
-    bloom_max_reclassifications: int = 1
-    bloom_distribution_weights: dict[str, float] = Field(default_factory=lambda: {
-        "Remember": 10, "Understand": 20, "Apply": 30,
-        "Analyze": 20, "Evaluate": 10, "Create": 10,
-    })
+    # Document upload guardrails.
+    max_upload_size_bytes: int = 25 * 1024 * 1024
 
-    @field_validator("gemini_api_key", mode="before")
-    @classmethod
-    def normalize_gemini_api_key(cls, value):
-        if value is None:
-            return None
-        value = str(value).strip()
-        return value or None
+    # Local Jrine/blooms taxonomy classifier (primary classifier, loaded once at startup).
+    bloom_model_id: str = "Jrine/blooms"
+    bloom_model_dir: str = str(BACKEND_DIR / "models" / "jrine-blooms")
+    bloom_model_preload: bool = True
+    bloom_max_length: int = 256
+    bloom_batch_size: int = 16
+    bloom_device: str = "auto"
+
+    # Secondary OpenAI verifier (preserved for future activation; disabled at runtime).
+    openai_bloom_enabled: bool = False
+    openai_api_key: str | None = None
+    openai_model: str = "gpt-5-mini"
+    openai_base_url: str = "https://api.openai.com/v1"
+    openai_timeout_seconds: float = 25.0
+    openai_max_retries: int = 2
+    bloom_calibrated_threshold: float = 0.85
+    bloom_score_margin_threshold: float = 0.15
 
     model_config = SettingsConfigDict(
-        env_file=_settings_env_file,
+        env_file=str(_settings_env_file),
+        env_file_encoding="utf-8",
         extra="ignore",
     )
 

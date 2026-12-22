@@ -218,11 +218,12 @@ class DatabasePaperPersistenceIntegrationTests(unittest.TestCase):
                 scores = {item: (0.97 if item == level else 0.006) for item in
                           ("Remember", "Understand", "Apply", "Analyze", "Evaluate", "Create")}
                 return {
-                    "status": "HELD",
+                    "status": "APPROVED",
                     "classification": {"bloom_level": level, "confidence": 0.97, "scores": scores,
-                                        "explanation": "Deterministic local integration fixture classification.", "evidence": []},
-                    "verification": {}, "validation": {"decision": "INTEGRATION_FIXTURE"},
-                    "hold_reason": "Explicit faculty review is required before approval.",
+                                        "explanation": "Deterministic local integration fixture classification.", "evidence": ["Explain how" if "Explain" in question["text"] else "Calculate"]},
+                    "verification": {"status": "AGREED", "bloom_level": level, "confidence": 0.97},
+                    "validation": {"decision": "AUTO_APPROVED", "verified": True},
+                    "hold_reason": None,
                     "attempts": [{"type": "CLASSIFIER", "number": 1,
                                   "model": "local-integration-fixture",
                                   "result": {"evidence": question["text"]},
@@ -265,21 +266,10 @@ class DatabasePaperPersistenceIntegrationTests(unittest.TestCase):
             self.assertEqual(bank["question_count"], 4)
             self.assertEqual(bank["status"], "COMPLETE")
             self.assertEqual({q["topic"] for q in bank["questions"]}, {"Algebra", "Geometry"})
-            self.assertEqual(bank["approved_count"], 0)
-            self.assertEqual(bank["held_count"], 4)
-            self.assertTrue(all(q["classification_status"] == "HELD" for q in bank["questions"]))
-            # Generation gets approved questions only after explicit faculty
-            # review, even when the deterministic classifier fixture is confident.
-            with self.TestClient(self.main.app) as client:
-                for question in bank["questions"]:
-                    evidence = " ".join(question["text"].split()[:6])
-                    reviewed = client.post(
-                        f"/api/question-bank/{bank_id}/questions/{question['question_id']}/review-approve",
-                        json={"bloom_level": question["bloom_level"],
-                              "evidence": [evidence],
-                              "note": "Faculty verified this classification against the question wording."},
-                    )
-                    self.assertEqual(reviewed.status_code, 200, reviewed.text)
+            self.assertEqual(bank["approved_count"], 4)
+            self.assertEqual(bank["held_count"], 0)
+            self.assertTrue(all(q["classification_status"] == "APPROVED" for q in bank["questions"]))
+            self.assertTrue(all(q["validation_result"]["decision"] == "AUTO_APPROVED" for q in bank["questions"]))
             bank_ids.append(bank["bank_id"])
 
             pdf_document = fitz.open()
@@ -300,7 +290,7 @@ class DatabasePaperPersistenceIntegrationTests(unittest.TestCase):
             self.assertEqual(pdf_bank["question_count"], 2)
             self.assertEqual(pdf_bank["status"], "COMPLETE")
             self.assertEqual({q["topic"] for q in pdf_bank["questions"]}, {"Chemistry"})
-            self.assertTrue(all(q["classification_status"] == "HELD" for q in pdf_bank["questions"]))
+            self.assertTrue(all(q["classification_status"] == "APPROVED" for q in pdf_bank["questions"]))
             bank_ids.append(pdf_bank["bank_id"])
 
             with self.TestClient(self.main.app) as client:
@@ -353,13 +343,14 @@ class DatabasePaperPersistenceIntegrationTests(unittest.TestCase):
                 retrieved = client.get(f"/api/exam/generated-papers/{paper_id}")
             self.assertEqual(retrieved.status_code, 200, retrieved.text)
             record = retrieved.json()
-            expected_blueprint = {
-                "number_of_questions": 2,
-                "topics": ["Algebra", "Geometry"],
-                "bloom_distribution": {"Understand": 1, "Apply": 1},
-                "total_marks": None,
-            }
-            self.assertEqual(record["blueprint"], expected_blueprint)
+            self.assertEqual(record["blueprint"]["number_of_questions"], 2)
+            self.assertEqual(record["blueprint"]["topics"], ["Algebra", "Geometry"])
+            self.assertEqual(
+                {level: count for level, count in record["blueprint"]["bloom_distribution"].items() if count},
+                {"Understand": 1, "Apply": 1},
+            )
+            self.assertEqual(sum(record["blueprint"]["bloom_distribution"].values()), 2)
+            self.assertEqual(record["blueprint"]["total_marks"], None)
             self.assertEqual(set(record["selected_question_ids"]), selected_ids)
 
             with connect_database() as conn:
@@ -479,33 +470,31 @@ class DatabasePaperPersistenceIntegrationTests(unittest.TestCase):
                     except (ValueError, IndexError):
                         pass
 
-    def test_upload_hold_manual_approval_and_bloom_generation_persists_encrypted_question(self):
+    def test_upload_hold_remains_ineligible_and_manual_routes_are_absent(self):
         from app.services.database import connect_database
         from pptx import Presentation
 
-        actor = {"sub": "0", "username": "local-manual-review-fixture", "role": "CONTROLLER", "center_id": None}
+        actor = {"sub": "0", "username": "local-held-classification-fixture", "role": "CONTROLLER", "center_id": None}
         self.main.app.dependency_overrides[self.main.require_master_admin] = lambda: actor
-        self.main.app.dependency_overrides[self.main.require_question_reviewer] = lambda: actor
         original_classifier = self.main.bloom_classifier
         original_audit = self.main.audit.record
 
         class HeldClassifier:
             async def classify_question(self, _question):
                 return {"status": "HELD", "classification": {}, "verification": {},
-                        "validation": {"decision": "HELD"},
-                        "hold_reason": "GEMINI_API_KEY is not configured.", "attempts": [], "events": [],
+                        "validation": {"decision": "HELD", "verified": False},
+                        "hold_reason": "Automatic classification could not be completed.", "attempts": [], "events": [],
                         "classifier_model": None, "verifier_model": None}
 
         self.main.bloom_classifier = HeldClassifier()
         self.main.audit.record = lambda _event: {"recorded": False, "mode": "integration-test"}
-        filename = f"suraksh-manual-review-{uuid4().hex}.pptx"
-        bank_id = paper_id = None
+        filename = f"suraksh-held-classification-{uuid4().hex}.pptx"
+        bank_id = None
         source_path = None
         presentation = Presentation()
         slide = presentation.slides.add_slide(presentation.slide_layouts[6])
         box = slide.shapes.add_textbox(100, 100, 8000000, 6000000)
-        question_text = "Explain how a linear equation is solved."
-        box.text = f"Unit 1: Algebra\n1. {question_text}"
+        box.text = "Unit 1: Algebra\n1. Explain how a linear equation is solved."
         with tempfile.NamedTemporaryFile(suffix=".pptx") as temporary:
             presentation.save(temporary.name)
             temporary.seek(0)
@@ -517,64 +506,133 @@ class DatabasePaperPersistenceIntegrationTests(unittest.TestCase):
                         files={"file": (filename, content,
                                 "application/vnd.openxmlformats-officedocument.presentationml.presentation")})
                     self.assertEqual(uploaded.status_code, 200, uploaded.text)
-                    uploaded_bank = uploaded.json()
-                    bank_id = uploaded_bank["bank_id"]
-                    self.assertEqual(uploaded_bank["question_count"], 1)
-                    self.assertEqual(uploaded_bank["held_count"], 1)
-                    self.assertIsNone(uploaded_bank["questions"][0]["bloom_level"])
-                    extracted_question = uploaded_bank["questions"][0]
-                    question_id = extracted_question["question_id"]
-
-                    approved = client.post(
-                        f"/api/question-bank/{bank_id}/questions/{question_id}/review-approve",
-                        json={"bloom_level": "Understand", "topic": "Algebra",
-                              "evidence": ["Explain how a linear equation is solved"],
-                              "note": "The question asks the student to explain a solving process."},
-                    )
-                    self.assertEqual(approved.status_code, 200, approved.text)
-                    self.assertEqual(approved.json()["question"]["classification_status"], "APPROVED")
-                    self.assertEqual(approved.json()["question"]["bloom_level"], "Understand")
-                    self.assertEqual(approved.json()["question"]["verification_status"], "MANUAL_REVIEW_APPROVED")
-
+                    result = uploaded.json()
+                    bank_id = result["bank_id"]
+                    question = result["questions"][0]
+                    self.assertEqual(question["classification_status"], "HELD")
+                    self.assertFalse(question["validation_result"]["verified"])
                     generated = client.post("/api/exam/generate", json={
                         "bank_id": bank_id, "number_of_questions": 1,
-                        "exam_name": "Manual review integration", "topics": ["Algebra"],
+                        "exam_name": "Held question integration", "topics": ["Algebra"],
                         "bloom_distribution": {"Understand": 1},
                     })
-                    self.assertEqual(generated.status_code, 200, generated.text)
-                    paper_id = generated.json()["paper_id"]
-                    self.assertEqual(generated.json()["questions"][0]["question_id"], question_id)
-                    persisted = client.get(f"/api/exam/generated-papers/{paper_id}")
-                    self.assertEqual(persisted.status_code, 200, persisted.text)
-                    self.assertEqual(persisted.json()["questions"][0]["text"], extracted_question["text"])
-
+                    self.assertEqual(generated.status_code, 400)
+                    removed = client.post(
+                        f"/api/question-bank/{bank_id}/questions/{question['question_id']}/review-approve", json={})
+                    self.assertEqual(removed.status_code, 404)
             with connect_database() as conn:
-                status, level, topic, ciphertext, security_metadata = conn.execute(
-                    """SELECT classification_status,bloom_level,topic,content_ciphertext,content_security_metadata
-                       FROM question_bank_questions WHERE bank_id=%s AND question_id=%s""",
-                    (bank_id, question_id),
-                ).fetchone()
-                self.assertEqual((status, level, topic), ("APPROVED", "Understand", "Algebra"))
-                self.assertIsNotNone(ciphertext)
-                self.assertIsNotNone(security_metadata)
-                self.assertNotIn(extracted_question["text"].encode(), bytes(ciphertext))
+                status = conn.execute(
+                    "SELECT classification_status FROM question_bank_questions WHERE bank_id=%s AND question_id=%s",
+                    (bank_id, question["question_id"]),
+                ).fetchone()[0]
+                self.assertEqual(status, "HELD")
                 source_path = conn.execute("SELECT source_path FROM question_banks WHERE bank_id=%s", (bank_id,)).fetchone()[0]
         finally:
             self.main.bloom_classifier = original_classifier
             self.main.audit.record = original_audit
             self.main.app.dependency_overrides.pop(self.main.require_master_admin, None)
-            self.main.app.dependency_overrides.pop(self.main.require_question_reviewer, None)
             if bank_id:
                 self.main.question_banks.pop(bank_id, None)
                 with connect_database() as conn:
-                    if paper_id:
-                        conn.execute("DELETE FROM generated_papers WHERE paper_id=%s", (paper_id,))
                     conn.execute("DELETE FROM question_classification_attempts WHERE bank_id=%s", (bank_id,))
                     conn.execute("DELETE FROM question_bank_questions WHERE bank_id=%s", (bank_id,))
                     conn.execute("DELETE FROM question_banks WHERE bank_id=%s", (bank_id,))
                     conn.commit()
                 if source_path and source_path.startswith("local://"):
                     self.main.object_storage.delete(source_path.split("/encrypted-papers/", 1)[1])
+
+    def test_owned_question_bank_delete_cascades_classifications_and_removes_source(self):
+        from app.services.database import connect_database
+
+        suffix = uuid4().hex
+        bank_id = f"delete-bank-{suffix}"
+        question_id = f"delete-question-{suffix}"
+        paper_id = f"delete-blocking-paper-{suffix}"
+        object_name = f"question-banks/{bank_id}.pdf.enc"
+        source_path = None
+        prior_current_user = self.main.app.dependency_overrides.get(self.main.get_current_user)
+        prior_audit = self.main.audit.record_local
+        with connect_database() as conn:
+            center = conn.execute(
+                "SELECT id FROM exam_centers WHERE is_active=TRUE ORDER BY id LIMIT 1"
+            ).fetchone()
+        if center is None:
+            self.skipTest("No active development center is available for the deletion fixture.")
+        center_id = center[0]
+        actor = {"sub": "delete-fixture", "username": "delete-fixture",
+                 "role": "MASTER_CENTER", "center_id": center_id}
+        original_source = b"synthetic encrypted-source fixture"
+        encrypted_source, source_metadata = self.main.security.encrypt_source_file(
+            original_source, bank_id, hashlib.sha256(original_source).hexdigest()
+        )
+        source_path = self.main.object_storage.put(
+            object_name, encrypted_source, content_type="application/vnd.suraksh.encrypted-source"
+        )
+        self.main.question_bank_store.create_bank(
+            bank_id=bank_id, owner_center_id=center_id, filename=f"{bank_id}.pdf",
+            source_path=source_path, source_sha256=hashlib.sha256(original_source).hexdigest(),
+            source_security_metadata=source_metadata,
+            questions=[{"question_id": question_id, "source_number": 1,
+                        "text": "Synthetic deletion fixture.", "topic": "Testing",
+                        "topic_status": "HEADING"}],
+        )
+        self.main.question_bank_store.save_classification(bank_id, question_id, {
+            "status": "HELD", "classification": {}, "verification": {},
+            "validation": {"decision": "HELD", "verified": False},
+            "hold_reason": "Synthetic test fixture.",
+            "attempts": [{"type": "CLASSIFIER", "number": 1, "model": "test-model",
+                          "result": {"bloom_level": "Understand"}, "validation_errors": []}],
+            "events": [],
+        })
+        self.main.paper_store.create(
+            paper_id, bank_id, center_id, "Deletion blocker fixture",
+            {"number_of_questions": 1, "topics": ["Testing"], "bloom_distribution": {"Understand": 1}},
+            [{"question_id": question_id}],
+        )
+        self.main.app.dependency_overrides[self.main.get_current_user] = lambda: actor
+        self.main.audit.record_local = lambda _event: {"recorded": True, "mode": "test"}
+        try:
+            with self.TestClient(self.main.app) as client:
+                blocked = client.delete(f"/api/question-bank/{bank_id}")
+                self.assertEqual(blocked.status_code, 409, blocked.text)
+                self.assertEqual(self.main.object_storage.get_reference(source_path), encrypted_source)
+                with connect_database() as conn:
+                    self.assertEqual(conn.execute(
+                        "SELECT COUNT(*) FROM question_bank_questions WHERE bank_id=%s", (bank_id,)
+                    ).fetchone()[0], 1)
+                    conn.execute("DELETE FROM generated_papers WHERE paper_id=%s", (paper_id,))
+                    conn.commit()
+
+                deleted = client.delete(f"/api/question-bank/{bank_id}")
+                self.assertEqual(deleted.status_code, 200, deleted.text)
+                self.assertTrue(deleted.json()["deleted"])
+            with connect_database() as conn:
+                self.assertEqual(conn.execute(
+                    "SELECT COUNT(*) FROM question_banks WHERE bank_id=%s", (bank_id,)
+                ).fetchone()[0], 0)
+                self.assertEqual(conn.execute(
+                    "SELECT COUNT(*) FROM question_bank_questions WHERE bank_id=%s", (bank_id,)
+                ).fetchone()[0], 0)
+                self.assertEqual(conn.execute(
+                    "SELECT COUNT(*) FROM question_classification_attempts WHERE bank_id=%s", (bank_id,)
+                ).fetchone()[0], 0)
+            with self.assertRaises(FileNotFoundError):
+                self.main.object_storage.get_reference(source_path)
+        finally:
+            self.main.audit.record_local = prior_audit
+            if prior_current_user is None:
+                self.main.app.dependency_overrides.pop(self.main.get_current_user, None)
+            else:
+                self.main.app.dependency_overrides[self.main.get_current_user] = prior_current_user
+            self.main.question_banks.pop(bank_id, None)
+            with connect_database() as conn:
+                conn.execute("DELETE FROM generated_papers WHERE paper_id=%s", (paper_id,))
+                conn.execute("DELETE FROM question_classification_attempts WHERE bank_id=%s", (bank_id,))
+                conn.execute("DELETE FROM question_bank_questions WHERE bank_id=%s", (bank_id,))
+                conn.execute("DELETE FROM question_banks WHERE bank_id=%s", (bank_id,))
+                conn.commit()
+            if source_path:
+                self.main.object_storage.delete(object_name)
 
     def test_existing_master_and_center_question_bank_isolation_without_content_mutation(self):
         """Exercise real local DB owner scopes without returning or printing question text."""
@@ -797,10 +855,9 @@ class DatabasePaperPersistenceIntegrationTests(unittest.TestCase):
                 conn.execute("DELETE FROM auth_rate_limit_buckets WHERE bucket_hash=%s", (bucket_hash,))
                 conn.commit()
 
-    def test_duplicate_source_bank_creation_is_serialized_and_center_scoped(self):
-        """Two workers cannot ingest the same source into one center concurrently."""
+    def test_identical_source_can_create_independent_same_and_cross_center_banks(self):
+        """Identical PDFs create separately owned banks for any center."""
         from app.services.database import connect_database
-        from app.services.question_bank_store import DuplicateSourceBankError
 
         source_hash = hashlib.sha256(f"duplicate-race-{uuid4().hex}".encode()).hexdigest()
         center_ids = []
@@ -821,35 +878,27 @@ class DatabasePaperPersistenceIntegrationTests(unittest.TestCase):
                 source_path="local://integration-test/encrypted-fixture",
                 source_sha256=source_hash, questions=[])
 
-        outcomes = []
         try:
             with ThreadPoolExecutor(max_workers=2) as pool:
                 futures = [pool.submit(create, index) for index in range(2)]
                 for future in futures:
-                    try:
-                        future.result(timeout=30)
-                        outcomes.append("created")
-                    except DuplicateSourceBankError as exc:
-                        outcomes.append(exc.scope)
-            self.assertCountEqual(outcomes, ["created", "same_center"])
+                    future.result(timeout=30)
             with connect_database() as conn:
                 rows = conn.execute(
                     "SELECT bank_id, owner_center_id FROM question_banks WHERE source_sha256=%s",
                     (source_hash,)).fetchall()
-            self.assertEqual(len(rows), 1)
-            self.assertEqual(rows[0][1], owner_center_id)
+            self.assertEqual(len(rows), 2)
+            self.assertEqual({str(row[0]) for row in rows}, set(bank_ids))
+            self.assertEqual({int(row[1]) for row in rows}, {owner_center_id})
 
             if len(center_ids) > 1:
-                # Cross-center reuse remains an independent bank and is allowed
-                # only when the caller has explicitly confirmed it.
                 cross_bank_id = uuid4().hex
                 bank_ids.append(cross_bank_id)
                 self.main.question_bank_store.create_bank(
                     bank_id=cross_bank_id, owner_center_id=center_ids[1],
-                    filename="confirmed-cross-center-fixture.pdf",
+                    filename="cross-center-fixture.pdf",
                     source_path="local://integration-test/encrypted-fixture-copy",
-                    source_sha256=source_hash, questions=[],
-                    allow_cross_center_duplicate=True)
+                    source_sha256=source_hash, questions=[])
                 with connect_database() as conn:
                     owners = conn.execute(
                         "SELECT owner_center_id FROM question_banks WHERE source_sha256=%s ORDER BY owner_center_id",

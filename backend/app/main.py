@@ -10,15 +10,18 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 from fastapi import File, Form, UploadFile
-from fastapi import FastAPI, HTTPException, Header, Query, Request
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Header, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, model_validator
 import psycopg
 from .services.face_service import (
-    encode_face,
-    compare_faces,
     check_liveness,
+    compare_faces,
+    detect_faces_with_meta,
+    encode_face,
 )
+from .services.local_bloom_service import local_bloom_service
+from .services.hybrid_bloom_service import ensure_hybrid_bloom_schema, hybrid_bloom_service
 from fastapi import Depends
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from .services.auth import (
@@ -39,15 +42,13 @@ from .services.formatter import parse_question
 from .services.metadata import MetadataStore
 from .services.pdf_generator import generate_pdf_bytes
 from .services.security import SecurityManager, create_envelope_crypto_provider
-from .services.selector import calculate_bloom_distribution, select_blueprint_questions
+from .services.selector import get_question_availability, select_standard_questions
 from .services.storage import SecureObjectStorage
 from .services.schema import ensure_center_schema, ensure_question_bank_schema
-from .services.question_bank_store import QuestionBankStore, DuplicateSourceBankError
-from .services.bloom_classification import BloomClassificationService
+from .services.question_bank_store import QuestionBankStore, QuestionBankInUseError
 from .services.paper_store import GeneratedPaperStore
 from .services.risk import assess_login_risk, required_face_matches
 from .services.monitoring import PersistentPaperMonitoringSessions
-from .services.topic_classification import TopicClassificationService
 from .services.database import connect_database
 from .services.rate_limit import SlidingWindowRateLimiter, DatabaseSlidingWindowRateLimiter
 from .services.request_metadata import TrustedRequestMetadataMiddleware
@@ -83,17 +84,20 @@ face_rate_limiter = SlidingWindowRateLimiter(limit=8, window_seconds=600)
 monitor_rate_limiter = SlidingWindowRateLimiter(limit=180, window_seconds=600)
 shared_rate_limiter = DatabaseSlidingWindowRateLimiter()
 active_paper_monitoring = PersistentPaperMonitoringSessions()
-topic_classifier = TopicClassificationService()
 logger = logging.getLogger("suraksh.startup")
 CENTER_REGISTRATION_FACE_TIMEOUT_SECONDS = 60.0
 
 
 @app.on_event("startup")
-async def report_safe_startup_readiness():
-    # This confirms only the active process configuration; it never logs key material.
-    logger.info("Gemini classification configured=%s classifier_model=%s verifier_model=%s",
-                bool(settings.gemini_api_key), settings.gemini_model,
-                settings.gemini_verifier_model)
+async def initialize_application():
+    ensure_question_bank_schema()
+    if settings.bloom_model_preload:
+        await run_in_threadpool(local_bloom_service.load)
+    logger.info(
+        "Suraksh started (environment=%s, bloom_model_ready=%s)",
+        settings.app_env,
+        local_bloom_service.is_ready,
+    )
 
 
 def pending_face_session(user):
@@ -259,15 +263,6 @@ def require_master_admin(current_user=Depends(get_current_user)):
     return current_user
 
 
-def require_question_reviewer(current_user=Depends(get_current_user)):
-    """Allow controllers, owning masters, and officers reviewing their own center."""
-    if current_user.get("role") not in {"CONTROLLER", "MASTER_CENTER", "CENTER_OFFICER"}:
-        raise HTTPException(status_code=403, detail="Question review access required.")
-    if current_user.get("role") in {"MASTER_CENTER", "CENTER_OFFICER"} and not current_user.get("center_id"):
-        raise HTTPException(status_code=403, detail="Account is not linked to a center.")
-    return current_user
-
-
 def managed_center_ids(conn, current_user):
     if current_user.get("role") == "CONTROLLER":
         rows = conn.execute("SELECT id FROM exam_centers").fetchall()
@@ -353,9 +348,6 @@ metadata_store = MetadataStore()
 audit = AuditService()
 question_bank_store = QuestionBankStore(content_crypto=security)
 paper_store = GeneratedPaperStore(content_crypto=security)
-bloom_classifier = BloomClassificationService()
-if hasattr(topic_classifier.provider, "readiness_provider"):
-    topic_classifier.provider.readiness_provider = bloom_classifier.provider
 
 
 def load_question_bank(bank_id: str, current_user=None, *, source_access=False):
@@ -370,6 +362,15 @@ def load_question_bank(bank_id: str, current_user=None, *, source_access=False):
     if bank:
         question_banks[bank_id] = bank
     return bank
+
+
+def _load_readable_bank(bank_id: str, current_user=None, *, source_access=False):
+    """Load a bank during multi-bank aggregation, skipping unreadable historical keys."""
+    try:
+        return load_question_bank(bank_id, current_user, source_access=source_access)
+    except ValueError as exc:
+        logger.warning("Skipping unreadable question bank %s during aggregation (%s).", bank_id, type(exc).__name__)
+        return None
 
 
 def load_question_bank_metadata(bank_id: str, current_user):
@@ -405,31 +406,24 @@ def load_generated_paper(paper_id: str, current_user=None):
 
 
 class GenerateRequest(BaseModel):
-    bank_id: str
+    bank_id: str | None = None
     number_of_questions: int = Field(ge=1, le=500)
     exam_name: str = Field(default="Question Paper", min_length=1, max_length=160)
     topics: list[str] = Field(default_factory=list, max_length=100)
-    bloom_distribution: dict[str, int] = Field(default_factory=dict)
+    selected_question_ids: list[str] = Field(default_factory=list, max_length=500)
+    allow_partial: bool = False
     total_marks: float | None = Field(default=None, gt=0)
 
     @model_validator(mode="after")
     def validate_blueprint(self):
-        if len(set(topic.strip().casefold() for topic in self.topics)) != len(self.topics):
+        cleaned = [topic.strip() for topic in self.topics if topic.strip()]
+        if len(set(topic.casefold() for topic in cleaned)) != len(cleaned):
             raise ValueError("topics must not contain duplicates.")
         return self
 
 
-class DistributionPreviewRequest(BaseModel):
-    bank_id: str
-    number_of_questions: int = Field(ge=1, le=500)
-    topics: list[str] = Field(default_factory=list, max_length=100)
-
-
-class ManualQuestionReviewRequest(BaseModel):
-    bloom_level: Literal["Remember", "Understand", "Apply", "Analyze", "Evaluate", "Create"]
-    evidence: list[str] = Field(min_length=1, max_length=3)
-    note: str = Field(min_length=20, max_length=2000)
-    topic: str | None = Field(default=None, min_length=2, max_length=80)
+class UserStatusUpdateRequest(BaseModel):
+    is_active: bool
 
 
 class SecureRequest(BaseModel):
@@ -460,52 +454,248 @@ def health():
             if settings.fabric_audit_url
             else "local-audit-fallback"
         ),
-        "gemini_classification": {
-            "configured": bool(settings.gemini_api_key),
-            "classifier_model": settings.gemini_model,
-            "verifier_model": settings.gemini_verifier_model,
-            "fallback_model": settings.gemini_fallback_model,
-        },
+        "max_upload_size_bytes": settings.max_upload_size_bytes,
     }
 
 
-@app.get("/api/controller/gemini-readiness")
-async def gemini_readiness(check_connectivity: bool = Query(default=False),
-                           include_free_tier_candidates: bool = Query(default=False),
-                           current_user=Depends(require_role("CONTROLLER"))):
-    """Inspect active Gemini config; network check runs only on explicit request."""
-    result = {"configured": bool(settings.gemini_api_key),
-              "classifier_model": settings.gemini_model,
-              "verifier_model": settings.gemini_verifier_model,
-              "fallback_model": settings.gemini_fallback_model,
-              "circuit_breaker": bloom_classifier.provider.circuit_breaker.snapshot(),
-              "connectivity_checked": False}
-    if check_connectivity:
-        check = await bloom_classifier.provider.check_connectivity(
-            include_free_tier_candidates=include_free_tier_candidates
+class BloomClassifyRequest(BaseModel):
+    questions: list[str] = Field(min_length=1, max_length=128)
+    batch_size: int | None = Field(default=None, ge=1, le=64)
+
+
+@app.get("/api/model/health")
+def model_health():
+    """Return local Jrine/blooms model status and runtime metrics (zero secrets)."""
+    return local_bloom_service.health()
+
+
+@app.get("/api/model/ready")
+def model_ready():
+    """Readiness probe: HTTP 200 when the local Bloom model is loaded once and ready."""
+    info = local_bloom_service.health()
+    if not info["ready"]:
+        return Response(
+            content=json.dumps({"ready": False, "status": info["status"], "error": info["error"]}),
+            status_code=503,
+            media_type="application/json",
+            headers={"Cache-Control": "no-store"},
         )
-        result.update(check)
-        result["connectivity_checked"] = check.get("connectivity_checked", not check.get("retry_suppressed", False))
-        audit.record_local({"event": "GEMINI_CONNECTIVITY_CHECK",
-                            "actor": current_user.get("username"),
-                            "configured": result["configured"],
-                            "reachable": result.get("reachable", False)})
-    return result
+    return {
+        "ready": True,
+        "status": "ready",
+        "model_id": info["model_id"],
+        "device": info["device"],
+        "load_count": info["load_count"],
+        "load_time_ms": info["load_time_ms"],
+    }
 
 
-@app.post("/api/controller/gemini-connectivity/retry")
-async def retry_gemini_connectivity(current_user=Depends(require_role("CONTROLLER"))):
-    """Controller-triggered minimal connectivity probe; sends no bank content."""
-    check = await bloom_classifier.provider.check_connectivity()
-    audit.record_local({
-        "event": "GEMINI_CONNECTIVITY_RETRY",
-        "actor": current_user.get("username"),
-        "configured": check.get("configured", False),
-        "reachable": check.get("reachable", False),
-        "retry_suppressed": check.get("retry_suppressed", False),
-        "circuit_breaker": check.get("circuit_breaker", {}).get("state"),
-    })
-    return {**check, "connectivity_checked": check.get("connectivity_checked", True)}
+@app.post("/api/model/classify")
+async def model_classify_batch(
+    payload: BloomClassifyRequest,
+    current_user=Depends(get_current_user),
+):
+    """Run offline batch Bloom-level inference using the singleton Jrine/blooms model."""
+    if current_user.get("role") not in {"CONTROLLER", "MASTER_CENTER", "CENTER_OFFICER"}:
+        raise HTTPException(status_code=403, detail="Access denied.")
+    import time as _time
+    t0 = _time.perf_counter()
+    try:
+        predictions = await run_in_threadpool(
+            local_bloom_service.predict_batch,
+            payload.questions,
+            payload.batch_size,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    elapsed_ms = round((_time.perf_counter() - t0) * 1000.0, 2)
+    info = local_bloom_service.health()
+    return {
+        "model_id": info["model_id"],
+        "device": info["device"],
+        "count": len(predictions),
+        "inference_ms": elapsed_ms,
+        "predictions": predictions,
+    }
+
+
+@app.get("/api/dashboard/summary")
+def get_dashboard_summary(current_user=Depends(get_current_user)):
+    """Return strictly tenant-scoped dashboard metrics (zero AI classification fields)."""
+    ensure_question_bank_schema()
+    role = current_user.get("role")
+    if role not in {"CONTROLLER", "MASTER_CENTER", "CENTER_OFFICER"}:
+        raise HTTPException(status_code=403, detail="Access denied.")
+    banks = list_question_banks(current_user)
+    bank_ids = [b["bank_id"] for b in banks]
+    extracted_questions = question_bank_store.count_questions_for_banks(bank_ids)
+    generated_count = 0
+    secured_count = 0
+    centers_count = 0
+    recent_papers = []
+    if role in {"CONTROLLER", "MASTER_CENTER"}:
+        all_centers = role == "CONTROLLER"
+        owner_center_id = None if all_centers else current_user.get("center_id")
+        papers = paper_store.list_for_owner(owner_center_id, all_centers, limit=500)
+        generated_count = len(papers)
+        secured_count = sum(1 for item in papers if item.get("status") == "SECURED")
+        recent_papers = papers[:6]
+        with connect_database() as conn:
+            centers_count = len(managed_center_ids(conn, current_user))
+    return Response(
+        content=json.dumps({
+            "role": role,
+            "banks_count": len(banks),
+            "uploaded_documents_count": len(banks),
+            "extracted_questions": extracted_questions,
+            "generated_papers": generated_count,
+            "secured_papers": secured_count,
+            "centers_count": centers_count,
+            "recent_uploads": banks[:6],
+            "recent_papers": recent_papers,
+        }, default=str),
+        media_type="application/json",
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+            "Pragma": "no-cache",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@app.get("/api/question-bank/availability")
+def get_aggregate_availability(
+    bank_id: str | None = Query(default=None),
+    topics: list[str] = Query(default=[]),
+    current_user=Depends(get_current_user),
+):
+    """Return available extracted question count using SQL metadata only (no RSA decryption)."""
+    ensure_question_bank_schema()
+    if bank_id and bank_id.upper() != "ALL":
+        meta = load_question_bank_metadata(bank_id, current_user)
+        if not meta:
+            raise HTTPException(404, "Question bank not found.")
+        ensure_question_bank_source_access(meta, current_user)
+        avail = question_bank_store.get_availability_for_banks([bank_id], topics)
+        return Response(
+            content=json.dumps({
+                "bank_id": bank_id,
+                "filename": meta["filename"],
+                **avail,
+            }, default=str),
+            media_type="application/json",
+            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        )
+
+    visible_banks = list_question_banks(current_user)
+    bank_ids = [b["bank_id"] for b in visible_banks]
+    avail = question_bank_store.get_availability_for_banks(bank_ids, topics)
+    return Response(
+        content=json.dumps({
+            "bank_id": "ALL",
+            "filename": "All available question banks",
+            "banks_count": len(visible_banks),
+            "skipped_unreadable_banks": 0,
+            **avail,
+        }, default=str),
+        media_type="application/json",
+        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+    )
+
+
+@app.get("/api/question-bank/library")
+def get_question_library(
+    bank_id: str | None = Query(default=None),
+    topic: str | None = Query(default=None),
+    bloom_level: str | None = Query(default=None),
+    search: str | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=250),
+    offset: int = Query(default=0, ge=0),
+    current_user=Depends(get_current_user),
+):
+    """Tenant-scoped searchable Question Library containing actual extracted questions."""
+    ensure_question_bank_schema()
+    visible_banks = list_question_banks(current_user)
+    if bank_id and bank_id.upper() != "ALL":
+        visible_banks = [b for b in visible_banks if b["bank_id"] == bank_id]
+        if not visible_banks:
+            meta = question_bank_store.get_bank_metadata(bank_id)
+            if meta:
+                ensure_question_bank_source_access(meta, current_user)
+            raise HTTPException(status_code=404, detail="Question bank not found.")
+    topics_set = set()
+    items = []
+    skipped_unreadable = 0
+    single_bank_requested = bool(bank_id and bank_id.upper() != "ALL")
+    topic_q = (topic or "").strip().casefold()
+    bloom_q = (bloom_level or "").strip().casefold()
+    search_q = (search or "").strip().casefold()
+    try:
+        cls_map = hybrid_bloom_service.get_question_classifications_map([b["bank_id"] for b in visible_banks])
+    except Exception:
+        cls_map = {}
+    for b in visible_banks:
+        loaded = (
+            load_question_bank(b["bank_id"], current_user, source_access=True)
+            if single_bank_requested
+            else _load_readable_bank(b["bank_id"], current_user, source_access=True)
+        )
+        if not loaded:
+            if not single_bank_requested:
+                skipped_unreadable += 1
+            continue
+        for q in loaded["questions"]:
+            if q.get("topic"):
+                topics_set.add(str(q["topic"]).strip())
+            if topic_q and str(q.get("topic") or "").strip().casefold() != topic_q:
+                continue
+            if (
+                search_q
+                and search_q not in str(q.get("text") or "").casefold()
+                and search_q not in str(q.get("topic") or "").casefold()
+                and search_q not in str(b["filename"]).casefold()
+            ):
+                continue
+            cls = cls_map.get((b["bank_id"], q["question_id"])) or {}
+            q_bloom = cls.get("bloom_level")
+            if bloom_q and str(q_bloom or "").strip().casefold() != bloom_q:
+                continue
+            items.append({
+                "bank_id": b["bank_id"],
+                "bank_filename": b["filename"],
+                "question_id": q["question_id"],
+                "source_number": q["source_number"],
+                "source_reference": q.get("source_reference") or {},
+                "text": q["text"],
+                "formatted": q.get("formatted") or {},
+                "topic": q.get("topic"),
+                "marks": q.get("marks"),
+                "unit": q.get("unit"),
+                "bloom_level": q_bloom,
+                "bloom_confidence": cls.get("bloom_confidence"),
+                "classification_status": cls.get("classification_status"),
+            })
+    total = len(items)
+    sliced = items[offset:offset + limit]
+    return Response(
+        content=json.dumps({
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "skipped_unreadable_banks": skipped_unreadable,
+            "topics": sorted(topics_set),
+            "questions": sliced,
+        }, default=str),
+        media_type="application/json",
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+            "Pragma": "no-cache",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
 
 @app.get("/api/auth/me")
 def get_me(current_user=Depends(get_current_user)):
@@ -514,71 +704,67 @@ def get_me(current_user=Depends(get_current_user)):
     }
 @app.post("/api/question-bank/upload")
 async def upload_question_bank(
+    background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
-    confirm_cross_center_duplicate: bool = Form(default=False),
-    current_user=Depends(require_master_admin)
+    current_user=Depends(require_master_admin),
 ):
     if not file.filename:
         raise HTTPException(400, "No file selected.")
 
     ext = Path(file.filename).suffix.lower()
-
     if ext not in [".pptx", ".pdf"]:
-        raise HTTPException(
-            400,
-            "Only PPTX and PDF files are supported."
-        )
+        raise HTTPException(400, "Only PPTX and PDF files are supported.")
 
     bank_id = uuid4().hex
     file_bytes = await file.read()
+    if not file_bytes:
+        raise HTTPException(400, "Uploaded file is empty.")
+    max_bytes = int(getattr(settings, "max_upload_size_bytes", 25 * 1024 * 1024))
+    if len(file_bytes) > max_bytes:
+        raise HTTPException(413, f"File exceeds the maximum allowed size ({max_bytes // (1024 * 1024)} MB).")
+
     source_sha256 = hashlib.sha256(file_bytes).hexdigest()
     try:
-        ensure_center_schema()
         ensure_question_bank_schema()
-        source_matches = question_bank_store.inspect_source_hash(
-            source_sha256, current_user.get("center_id")
-        )
     except Exception as exc:
-        raise HTTPException(503, "Could not verify whether this question bank is already stored.") from exc
-    duplicate_banks = source_matches["same_center_banks"]
-    if duplicate_banks:
-        raise HTTPException(
-            409,
-            detail={"code": "DUPLICATE_SAME_CENTER", "scope": "same_center",
-                    "message": "This exact source file is already stored in your center. Open the existing bank instead of uploading a duplicate.",
-                    "existing_banks": duplicate_banks},
+        raise HTTPException(503, "Could not prepare question-bank storage.") from exc
+
+    # Same-center duplicate detection via SHA-256 content hash. Cross-center matches
+    # are never revealed to another center.
+    try:
+        dup = question_bank_store.find_duplicate_by_sha256(source_sha256, current_user.get("center_id"))
+    except Exception:
+        dup = {"same_center": None, "cross_center_match": False}
+    if dup.get("same_center"):
+        existing = dup["same_center"]
+        audit.record_local({
+            "event": "QUESTION_BANK_DUPLICATE_DETECTED",
+            "actor": current_user.get("username"),
+            "center_id": current_user.get("center_id"),
+            "existing_bank_id": existing["bank_id"],
+            "source_sha256": source_sha256,
+        })
+        return Response(
+            content=json.dumps({
+                "code": "SAME_CENTER_DUPLICATE",
+                "detail": f"This document was already uploaded in your center as '{existing['filename']}'. Open or delete the existing bank before uploading it again.",
+                "existing_bank": existing,
+            }, default=str),
+            status_code=409,
+            media_type="application/json",
+            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
         )
-    if source_matches["cross_center_duplicate"] and not confirm_cross_center_duplicate:
-        raise HTTPException(
-            409,
-            detail={"code": "CROSS_CENTER_DUPLICATE_CONFIRMATION_REQUIRED",
-                    "scope": "cross_center", "duplicate_source_warning": True,
-                    "message": "This exact source file is stored by another center. Confirm that this center should keep its own isolated copy before continuing."},
-        )
+
     try:
         raw, questions = extract_questions_from_bytes(file_bytes, file.filename)
-
     except Exception as e:
-        raise HTTPException(
-            400,
-            f"Could not process file: {e}"
-        )
+        raise HTTPException(400, f"Could not process file: {e}")
 
     if not questions:
         raise HTTPException(
             400,
-            "No numbered questions were detected. "
-            "Use formats such as 1., 2., 3. ..."
+            "No numbered questions were detected. Use formats such as 1., 2., 3. ...",
         )
-
-    candidate_topics = sorted({q.get("topic") for q in questions if q.get("topic")})
-    for question in questions:
-        if question.get("topic"):
-            question["topic_status"] = "HEADING"
-            question["topic_confidence"] = 1.0
-        else:
-            topic_result = await topic_classifier.classify_question(question, candidate_topics)
-            question.update(topic_result)
 
     try:
         encrypted_source, source_security_metadata = security.encrypt_source_file(
@@ -601,7 +787,8 @@ async def upload_question_bank(
         "questions": questions,
         "owner_center_id": current_user.get("center_id"),
         "source_sha256": source_sha256,
-        "status": "PROCESSING",
+        "status": "COMPLETE",
+        "question_count": len(questions),
     }
     try:
         question_bank_store.create_bank(
@@ -609,126 +796,115 @@ async def upload_question_bank(
             owner_center_id=current_user.get("center_id"),
             filename=file.filename,
             source_path=source_reference,
-            source_sha256=bank["source_sha256"],
+            source_sha256=source_sha256,
             questions=questions,
             source_security_metadata=source_security_metadata,
-            allow_cross_center_duplicate=confirm_cross_center_duplicate,
         )
-    except DuplicateSourceBankError as exc:
-        # This uniquely named encrypted object was written by this request,
-        # but the advisory-locked DB transaction rejected its bank insert.
-        # Remove only that unreferenced race-loser object; ordinary database
-        # failures retain their encrypted object for recoverable reconciliation.
-        try:
-            object_storage.delete(object_name)
-        except Exception:
-            pass
-        detail = {"scope": exc.scope}
-        if exc.scope == "same_center":
-            detail.update({"code": "DUPLICATE_SAME_CENTER",
-                           "message": "This exact source file was uploaded to your center concurrently. Open the existing bank instead.",
-                           "existing_banks": [{"bank_id": bank_id} for bank_id in exc.existing_bank_ids]})
-        else:
-            detail.update({"code": "CROSS_CENTER_DUPLICATE_CONFIRMATION_REQUIRED",
-                           "duplicate_source_warning": True,
-                           "message": "This exact source file was stored by another center while the upload was processing. Explicit confirmation is required to keep a separate center-owned copy."})
-        raise HTTPException(409, detail=detail) from exc
     except Exception as exc:
-        # Keep the encrypted object as a recoverable orphan. Never remove the
-        # only successfully persisted source copy after a database failure.
         raise HTTPException(500, "Could not persist the uploaded question bank.") from exc
 
     question_banks[bank_id] = bank
+    audit.record_local({
+        "event": "QUESTION_BANK_UPLOADED",
+        "actor": current_user.get("username"),
+        "center_id": current_user.get("center_id"),
+        "bank_id": bank_id,
+        "filename": file.filename,
+        "question_count": len(questions),
+    })
 
-    for question in questions:
-        question_bank_store.mark_classifying(bank_id, question["question_id"])
-        result = await bloom_classifier.classify_question(question)
-        question_bank_store.save_classification(bank_id, question["question_id"], result)
-        question.update({
-            "classification_status": result["status"],
-            "bloom_level": (result.get("classification") or {}).get("bloom_level"),
-            "confidence": (result.get("classification") or {}).get("confidence"),
-            "confidence_scores": (result.get("classification") or {}).get("scores", {}),
-            "explanation": (result.get("classification") or {}).get("explanation"),
-            "evidence": (result.get("classification") or {}).get("evidence", []),
-            "verification_status": (result.get("verification") or {}).get("status"),
-            "verification_bloom_level": (result.get("verification") or {}).get("bloom_level"),
-            "verification_confidence": (result.get("verification") or {}).get("confidence"),
-            "validation_result": result.get("validation", {}),
-            "hold_reason": result.get("hold_reason"),
-            "classifier_model": result.get("classifier_model"),
-            "verifier_model": result.get("verifier_model"),
-            "unit": None,
-            "marks": None,
-        })
-        for event in result.get("events", []):
-            audit.record({
-                **event,
-                "actor": current_user.get("username"),
-                "center_id": current_user.get("center_id"),
-                "bank_id": bank_id,
-                "question_id": question["question_id"],
-            })
-
-    completion = question_bank_store.finish_bank(bank_id)
-    bank.update(completion)
-    bank["question_count"] = len(questions)
+    classification_batch_id = None
+    classification_status = "NOT_STARTED"
+    try:
+        batch = hybrid_bloom_service.create_batch(
+            bank_id=bank_id,
+            owner_center_id=current_user.get("center_id"),
+            requested_by=str(current_user.get("username") or "system"),
+            total_questions=len(questions),
+        )
+        classification_batch_id = batch["batch_id"]
+        classification_status = "RUNNING"
+        background_tasks.add_task(
+            hybrid_bloom_service.run_batch,
+            batch_id=batch["batch_id"],
+            bank_id=bank_id,
+            owner_center_id=current_user.get("center_id"),
+            questions=questions,
+            requested_by=str(current_user.get("username") or "system"),
+            only_pending=True,
+        )
+    except Exception as exc:
+        logger.warning("Could not start automatic Bloom classification for %s (%s).", bank_id, type(exc).__name__)
 
     return {
         "bank_id": bank_id,
         "filename": file.filename,
         "question_count": len(questions),
-        "status": completion["status"],
-        "approved_count": completion["approved_count"],
-        "held_count": completion["held_count"],
+        "status": "COMPLETE",
+        "classification_status": classification_status,
+        "classification_batch_id": classification_batch_id,
         "questions": questions,
     }
 
 
+@app.get("/api/question-bank/{bank_id}/classification-progress")
+def get_bank_classification_progress(bank_id: str, current_user=Depends(get_current_user)):
+    """Return live local Bloom classification progress and per-question results for one bank."""
+    ensure_question_bank_schema()
+    meta = load_question_bank_metadata(bank_id, current_user)
+    if not meta:
+        raise HTTPException(status_code=404, detail="Question bank not found.")
+    ensure_question_bank_source_access(meta, current_user)
+    summary = hybrid_bloom_service.get_bank_classification_summary(
+        bank_id,
+        total_questions=int(meta.get("question_count") or 0),
+    )
+    cls_map = hybrid_bloom_service.get_question_classifications_map([bank_id])
+    return {
+        **summary,
+        "filename": meta["filename"],
+        "results": [
+            {
+                "question_id": qid,
+                "bloom_level": info["bloom_level"],
+                "local_confidence": info["bloom_confidence"],
+                "bloom_scores": info["bloom_scores"],
+                "status": info["classification_status"],
+            }
+            for (_bid, qid), info in cls_map.items()
+        ],
+    }
+
+
 @app.post("/api/question-bank/preview")
-async def preview_question_bank(file: UploadFile = File(...),
-                               confirm_cross_center_duplicate: bool = Form(default=False),
-                               current_user=Depends(require_master_admin)):
-    """Check source identity before extraction, then preview only after confirmation."""
+async def preview_question_bank(
+    file: UploadFile = File(...),
+    current_user=Depends(require_master_admin),
+):
+    """Preview extracted questions before saving."""
     if not file.filename or Path(file.filename).suffix.lower() not in {".pdf", ".pptx"}:
         raise HTTPException(400, "Only PDF and PPTX files are supported.")
     data = await file.read()
     source_sha256 = hashlib.sha256(data).hexdigest()
     try:
-        ensure_center_schema()
-        ensure_question_bank_schema()
-        source_matches = question_bank_store.inspect_source_hash(
-            source_sha256, current_user.get("center_id")
-        )
-    except Exception as exc:
-        raise HTTPException(503, "Could not check for an existing question-bank source.") from exc
-    if source_matches["same_center_banks"]:
-        raise HTTPException(409, detail={
-            "code": "DUPLICATE_SAME_CENTER", "scope": "same_center",
-            "message": "This exact source file is already stored in your center. Open the existing bank instead of uploading a duplicate.",
-            "existing_banks": source_matches["same_center_banks"],
-        })
-    if source_matches["cross_center_duplicate"] and not confirm_cross_center_duplicate:
-        return {
-            "filename": Path(file.filename).name,
-            "source_sha256": source_sha256,
-            "duplicate_source_warning": True,
-            "requires_confirmation": True,
-            "message": "This exact source file is stored by another center. Confirm that this center should keep its own isolated copy before extracting or classifying it.",
-        }
-    try:
         _, questions, report = extract_questions_with_diagnostics_from_bytes(data, file.filename)
     except Exception as exc:
-        # Keep parser internals and source content out of client-visible errors.
         raise HTTPException(400, "Could not extract readable text from this document.") from exc
-    report["classification_started"] = False
     report["question_count"] = len(questions)
-    report["cross_center_duplicate"] = source_matches["cross_center_duplicate"]
-    return {"filename": Path(file.filename).name, "report": report,
-            "source_sha256": source_sha256,
-            "questions": [{"source_number": q["source_number"],
-                           "source_reference": q["source_reference"],
-                           "text": q["text"]} for q in questions]}
+    return {
+        "filename": Path(file.filename).name,
+        "report": report,
+        "source_sha256": source_sha256,
+        "questions": [
+            {
+                "source_number": q["source_number"],
+                "source_reference": q["source_reference"],
+                "text": q["text"],
+                "topic": q.get("topic"),
+            }
+            for q in questions
+        ],
+    }
 
 
 @app.get("/api/question-bank/{bank_id}/source")
@@ -759,39 +935,92 @@ def get_question_bank_source(bank_id: str, current_user=Depends(get_current_user
     return Response(
         content=plaintext,
         media_type=content_type,
-        headers={"Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache",
-                 "X-Content-Type-Options": "nosniff",
-                 "Content-Disposition": f'attachment; filename="{safe_filename}"'},
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+            "Pragma": "no-cache",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Disposition": f'attachment; filename="{safe_filename}"',
+        },
     )
 
 
 @app.get("/api/question-bank/{bank_id}/questions")
-def get_questions(
-    bank_id: str,
-    current_user=Depends(get_current_user)
-):
+def get_questions(bank_id: str, current_user=Depends(get_current_user)):
     ensure_question_bank_schema()
     bank = load_question_bank(bank_id, current_user, source_access=True)
-
     if not bank:
-        raise HTTPException(
-            404,
-            "Question bank not found."
-        )
-
+        raise HTTPException(404, "Question bank not found.")
     ensure_question_bank_source_access(bank, current_user)
-
     return Response(
         content=json.dumps({
-        "count": len(bank["questions"]),
-        "approved_count": bank["approved_count"],
-        "held_count": bank["held_count"],
-        "status": bank["status"],
-        "questions": bank["questions"],
+            "bank_id": bank["bank_id"],
+            "filename": bank["filename"],
+            "count": len(bank["questions"]),
+            "status": "COMPLETE",
+            "questions": bank["questions"],
         }, default=str),
         media_type="application/json",
-        headers={"Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache",
-                 "X-Content-Type-Options": "nosniff"},
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+            "Pragma": "no-cache",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@app.delete("/api/question-bank/{bank_id}/questions/{question_id}")
+def delete_single_question(
+    bank_id: str,
+    question_id: str,
+    current_user=Depends(require_master_admin),
+):
+    """Delete an individual question inside an authorized question bank."""
+    ensure_question_bank_schema()
+    is_controller = current_user.get("role") == "CONTROLLER"
+    try:
+        deleted = question_bank_store.delete_question(
+            bank_id,
+            question_id,
+            current_user.get("center_id"),
+            is_controller=is_controller,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    if deleted is None:
+        raise HTTPException(status_code=404, detail="Question bank not found.")
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Question not found.")
+    audit.record_local({
+        "event": "QUESTION_DELETED",
+        "actor": current_user.get("username"),
+        "center_id": current_user.get("center_id"),
+        "bank_id": bank_id,
+        "question_id": question_id,
+    })
+    return {"deleted": True, "bank_id": bank_id, "question_id": question_id}
+
+
+@app.get("/api/question-bank/{bank_id}/availability")
+def get_bank_availability(
+    bank_id: str,
+    topics: list[str] = Query(default=[]),
+    current_user=Depends(get_current_user),
+):
+    """Return available valid extracted question count for this bank."""
+    ensure_question_bank_schema()
+    bank = load_question_bank(bank_id, current_user, source_access=True)
+    if not bank:
+        raise HTTPException(404, "Question bank not found.")
+    ensure_question_bank_source_access(bank, current_user)
+    availability = get_question_availability(bank["questions"], topics)
+    return Response(
+        content=json.dumps({
+            "bank_id": bank_id,
+            "filename": bank["filename"],
+            **availability,
+        }, default=str),
+        media_type="application/json",
+        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
     )
 
 
@@ -799,104 +1028,97 @@ def get_questions(
 def list_question_banks_api(current_user=Depends(get_current_user)):
     """List metadata for banks visible to this controller or exact-center user."""
     ensure_question_bank_schema()
-    return Response(
-        content=json.dumps({"banks": list_question_banks(current_user)}, default=str),
-        media_type="application/json",
-        headers={"Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache",
-                 "X-Content-Type-Options": "nosniff"},
-    )
-
-
-@app.post("/api/question-bank/{bank_id}/questions/{question_id}/review-approve")
-def manually_approve_question(
-    bank_id: str,
-    question_id: str,
-    review: ManualQuestionReviewRequest,
-    current_user=Depends(require_question_reviewer),
-):
-    """Approve an uncertain question only after explicit evidence-backed review."""
-    ensure_question_bank_schema()
-    bank = load_question_bank(bank_id, current_user, source_access=True)
-    if not bank:
-        raise HTTPException(status_code=404, detail="Question bank not found.")
-    ensure_question_bank_source_access(bank, current_user)
-    if not any(question["question_id"] == question_id for question in bank["questions"]):
-        raise HTTPException(status_code=404, detail="Question not found in this question bank.")
+    banks = list_question_banks(current_user)
     try:
-        result = question_bank_store.approve_manual_review(
-            bank_id, question_id, bloom_level=review.bloom_level,
-            evidence=review.evidence, note=review.note, topic=review.topic,
-            reviewer=current_user.get("username"),
-        )
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    audit.record_local({
-        "event": "QUESTION_MANUALLY_REVIEWED_AND_APPROVED",
-        "actor": current_user.get("username"), "center_id": current_user.get("center_id"),
-        "bank_id": bank_id, "question_id": question_id,
-        "bloom_level": review.bloom_level, "topic_assigned": bool(review.topic),
-    })
-    refreshed = load_question_bank(bank_id, current_user)
-    question = next(item for item in refreshed["questions"] if item["question_id"] == question_id)
+        summaries = hybrid_bloom_service.get_bank_summaries_map([b["bank_id"] for b in banks])
+        enriched = [{**b, **summaries.get(b["bank_id"], {})} for b in banks]
+    except Exception:
+        enriched = banks
     return Response(
-        content=json.dumps({"question": question, "bank": {key: refreshed[key] for key in
-            ("status", "question_count", "approved_count", "held_count")}}, default=str),
+        content=json.dumps({"banks": enriched}, default=str),
         media_type="application/json",
         headers={"Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache",
                  "X-Content-Type-Options": "nosniff"},
     )
 
 
-@app.post("/api/question-bank/{bank_id}/questions/{question_id}/reclassify")
-async def reclassify_question(
-    bank_id: str,
-    question_id: str,
-    request: Request,
-    current_user=Depends(require_question_reviewer),
-):
-    """Explicitly retry bounded Bloom classification for a held/pending row."""
-    enforce_rate_limit(auth_rate_limiter, f"question-reclassify:{current_user.get('sub')}", request)
+@app.delete("/api/question-bank/{bank_id}")
+def delete_question_bank(bank_id: str, current_user=Depends(get_current_user)):
+    """Delete only the authenticated Master Center's unused question bank."""
+    if current_user.get("role") != "MASTER_CENTER" or not current_user.get("center_id"):
+        raise HTTPException(status_code=403, detail="Only a linked Master Center can delete its question banks.")
     ensure_question_bank_schema()
-    bank = load_question_bank(bank_id, current_user, source_access=True)
+    bank = question_bank_store.get_bank_metadata(bank_id)
     if not bank:
         raise HTTPException(status_code=404, detail="Question bank not found.")
-    ensure_question_bank_source_access(bank, current_user)
-    question = next((item for item in bank["questions"] if item["question_id"] == question_id), None)
-    if question is None:
-        raise HTTPException(status_code=404, detail="Question not found in this question bank.")
-    if question.get("classification_status") not in {"HELD", "PENDING"}:
-        raise HTTPException(status_code=409, detail="Only HOLD or pending questions can be reclassified.")
-    result = await bloom_classifier.classify_question(question)
-    if result.get("status") == "APPROVED":
-        # Retrying an uncertain question may improve its evidence, but only a
-        # separate, explicit reviewer action can move a held row into selection.
-        result["status"] = "HELD"
-        result["hold_reason"] = "Reclassification completed. Explicit faculty review is still required before paper generation."
-        validation = result.setdefault("validation", {})
-        validation.update({"decision": "RECLASSIFIED_REQUIRES_REVIEW", "verified": False})
-        result["events"] = [event for event in result.get("events", [])
-                             if event.get("event") != "QUESTION_AUTO_APPROVED"]
-        result["events"].append({"event": "QUESTION_RECLASSIFIED_REQUIRES_REVIEW",
-                                 "bloom_level": (result.get("classification") or {}).get("bloom_level")})
-    question_bank_store.save_classification(bank_id, question_id, result)
+    ensure_master_resource_access(bank, current_user)
+
+    storage_prefix = f"{object_storage.mode.split('-')[0]}://{object_storage.bucket}/"
+    source_reference = bank.get("path")
+    if not isinstance(source_reference, str) or not source_reference.startswith(storage_prefix):
+        raise HTTPException(status_code=409, detail="This question bank's source is not in managed storage and cannot be safely deleted.")
+
+    def managed_object_name(reference):
+        if not isinstance(reference, str) or not reference.startswith(storage_prefix):
+            raise ValueError("Question-bank source is not in managed storage.")
+        return reference[len(storage_prefix):]
+
+    def read_source(reference):
+        managed_object_name(reference)
+        try:
+            return object_storage.get_reference(reference)
+        except FileNotFoundError:
+            return None
+        except Exception as exc:
+            response = getattr(exc, "response", None)
+            if response is not None and getattr(response, "status_code", None) == 404:
+                return None
+            raise
+
+    def delete_source(reference):
+        try:
+            object_storage.delete(managed_object_name(reference))
+        except Exception as exc:
+            response = getattr(exc, "response", None)
+            if response is None or getattr(response, "status_code", None) != 404:
+                raise
+
+    def restore_source(reference, encrypted_source):
+        object_storage.put(
+            managed_object_name(reference), encrypted_source,
+            content_type="application/vnd.suraksh.encrypted-source",
+        )
+
     audit.record_local({
-        "event": "QUESTION_RECLASSIFICATION_RETRIED",
-        "actor": current_user.get("username"), "center_id": current_user.get("center_id"),
-        "bank_id": bank_id, "question_id": question_id,
-        "status": result.get("status"),
-        "bloom_level": (result.get("classification") or {}).get("bloom_level"),
+        "event": "QUESTION_BANK_DELETE_REQUESTED",
+        "actor": current_user.get("username"),
+        "center_id": current_user.get("center_id"),
+        "bank_id": bank_id,
     })
-    refreshed = load_question_bank(bank_id, current_user)
-    updated_question = next(item for item in refreshed["questions"] if item["question_id"] == question_id)
-    return Response(
-        content=json.dumps({"question": updated_question, "status": result.get("status"),
-                            "hold_reason": result.get("hold_reason")}, default=str),
-        media_type="application/json",
-        headers={"Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache",
-                 "X-Content-Type-Options": "nosniff"},
-    )
+    try:
+        deleted = question_bank_store.delete_bank(
+            bank_id, current_user["center_id"], read_source=read_source,
+            delete_source=delete_source, restore_source=restore_source,
+        )
+    except QuestionBankInUseError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Could not safely delete this question bank. Please retry.") from exc
+    if deleted is None:
+        raise HTTPException(status_code=404, detail="Question bank not found.")
+
+    question_banks.pop(bank_id, None)
+    audit.record_local({
+        "event": "QUESTION_BANK_DELETED",
+        "actor": current_user.get("username"),
+        "center_id": current_user.get("center_id"),
+        "bank_id": bank_id,
+    })
+    return {"deleted": True, "bank_id": bank_id, "message": "Question bank deleted."}
+
+
 class LoginRequest(BaseModel):
     username: str
     password: str
@@ -1255,51 +1477,90 @@ async def request_center_registration(
 @app.post("/api/exam/generate")
 def generate_question_paper(
     request: GenerateRequest,
-    current_user=Depends(require_master_admin)
+    current_user=Depends(require_master_admin),
 ):
+    """Generate a question paper from one bank or all authorized question banks."""
     ensure_question_bank_schema()
-    bank = load_question_bank(request.bank_id, current_user)
+    use_all_banks = not request.bank_id or request.bank_id.strip().upper() == "ALL"
 
-    if not bank:
-        raise HTTPException(
-            404,
-            "Question bank not found."
-        )
+    if use_all_banks:
+        visible_banks = [
+            b for b in list_question_banks(current_user)
+            if current_user.get("role") == "CONTROLLER"
+            or str(b.get("owner_center_id")) == str(current_user.get("center_id"))
+        ]
+        if not visible_banks:
+            raise HTTPException(404, "No accessible question banks found.")
+        candidate_questions = []
+        primary_bank_id = None
+        skipped_unreadable = 0
+        for b in visible_banks:
+            loaded = _load_readable_bank(b["bank_id"], current_user)
+            if loaded:
+                if primary_bank_id is None:
+                    primary_bank_id = b["bank_id"]
+                candidate_questions.extend(loaded["questions"])
+            else:
+                skipped_unreadable += 1
+        if primary_bank_id is None:
+            raise HTTPException(400, "No readable question banks are available for paper generation.")
+    else:
+        bank = load_question_bank(request.bank_id, current_user)
+        if not bank:
+            raise HTTPException(404, "Question bank not found.")
+        ensure_master_resource_access(bank, current_user)
+        # Gate paper generation while automatic Bloom classification is still running or incomplete.
+        try:
+            cls_summary = hybrid_bloom_service.get_bank_classification_summary(
+                request.bank_id,
+                total_questions=len(bank.get("questions") or []),
+            )
+            if not cls_summary["ready_for_paper_generation"]:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"Bloom classification is still {cls_summary['status'].lower()} "
+                        f"({cls_summary['classified_count']}/{cls_summary['total_questions']} done). "
+                        "Wait for classification to complete before generating a question paper."
+                    ),
+                )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.warning("Skipping classification gate lookup for %s (%s).", request.bank_id, type(exc).__name__)
+        candidate_questions = bank["questions"]
+        primary_bank_id = request.bank_id
 
-    ensure_master_resource_access(bank, current_user)
-
+    topics_clean = list(dict.fromkeys(topic.strip() for topic in request.topics if topic.strip()))
     blueprint = {
         "number_of_questions": request.number_of_questions,
-        "topics": list(dict.fromkeys(topic.strip() for topic in request.topics)),
-        "bloom_distribution": request.bloom_distribution or None,
-        "bloom_weights": settings.bloom_distribution_weights,
+        "topics": topics_clean,
+        "source_mode": "ALL_BANKS" if use_all_banks else "SINGLE_BANK",
+        "allow_partial": bool(request.allow_partial),
+        "selected_question_ids": request.selected_question_ids or [],
         "total_marks": request.total_marks,
     }
     try:
-        selected_records = select_blueprint_questions(bank["questions"], blueprint)
-        actual_distribution = {level: sum(1 for record in selected_records
-                                          if record.get("bloom_level") == level)
-                               for level in ("Remember", "Understand", "Apply", "Analyze", "Evaluate", "Create")}
-        blueprint["bloom_distribution"] = actual_distribution
+        selected_records = select_standard_questions(candidate_questions, blueprint)
+        blueprint["number_of_questions"] = len(selected_records)
         if request.total_marks is not None:
             if any(record.get("marks") is None for record in selected_records):
                 raise ValueError("Total marks cannot be validated because selected questions have no stored marks.")
             actual_marks = sum(record["marks"] for record in selected_records)
             if abs(actual_marks - request.total_marks) > 0.001:
                 raise ValueError(f"Selected questions total {actual_marks:g} marks; requested {request.total_marks:g}.")
-
     except ValueError as e:
         raise HTTPException(400, str(e))
 
     selected_questions = [question["text"] for question in selected_records]
     selected_source_numbers = [question["source_number"] for question in selected_records]
     selected_question_ids = [question["question_id"] for question in selected_records]
+    paper_bank_id = selected_records[0].get("bank_id") or primary_bank_id
 
     paper_id = uuid4().hex
-
     try:
         paper_store.create(
-            paper_id, request.bank_id, current_user.get("center_id"),
+            paper_id, paper_bank_id, current_user.get("center_id"),
             request.exam_name, blueprint, selected_records,
         )
     except Exception as exc:
@@ -1311,14 +1572,21 @@ def generate_question_paper(
         "question_count": len(selected_questions),
     }
     if current_user.get("role") != "MASTER_CENTER":
+        try:
+            gen_cls_map = hybrid_bloom_service.get_question_classifications_map(
+                list({record.get("bank_id") or paper_bank_id for record in selected_records})
+            )
+        except Exception:
+            gen_cls_map = {}
         result["questions"] = [
             {
                 "number": i + 1,
                 "source_question": n,
                 "question_id": record["question_id"],
-                "bloom_level": record.get("bloom_level"),
                 "topic": record.get("topic"),
                 "marks": record.get("marks"),
+                "bloom_level": (gen_cls_map.get((record.get("bank_id") or paper_bank_id, record["question_id"])) or {}).get("bloom_level"),
+                "bloom_confidence": (gen_cls_map.get((record.get("bank_id") or paper_bank_id, record["question_id"])) or {}).get("bloom_confidence"),
                 "text": q,
                 "formatted": parse_question(q),
             }
@@ -1334,36 +1602,14 @@ def generate_question_paper(
         "actor": current_user.get("username"),
         "center_id": current_user.get("center_id"),
         "paper_id": paper_id,
-        "bank_id": request.bank_id,
+        "bank_id": paper_bank_id,
         "question_ids": selected_question_ids,
         "source_numbers": selected_source_numbers,
         "question_count": len(selected_question_ids),
         "exam_name": request.exam_name,
         "blueprint": blueprint,
-        "generation_mode": "topic_and_bloom_blueprint",
     })
     return result
-
-
-@app.post("/api/exam/bloom-distribution")
-def preview_bloom_distribution(
-    request: DistributionPreviewRequest,
-    current_user=Depends(require_master_admin),
-):
-    ensure_question_bank_schema()
-    bank = load_question_bank(request.bank_id, current_user)
-    if not bank:
-        raise HTTPException(404, "Question bank not found.")
-    ensure_master_resource_access(bank, current_user)
-    try:
-        distribution = calculate_bloom_distribution(
-            bank["questions"], request.number_of_questions,
-            request.topics, settings.bloom_distribution_weights,
-        )
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from exc
-    return {"number_of_questions": request.number_of_questions,
-            "topics": request.topics, "bloom_distribution": distribution}
 
 
 @app.get("/api/exam/generated-papers")
@@ -1839,6 +2085,80 @@ def get_registered_centers(
             for row in rows
         ]
     }
+
+
+@app.get("/api/controller/users")
+def list_managed_users(current_user=Depends(require_master_admin)):
+    """List users inside the caller's authorized center tree (no secrets/embeddings)."""
+    ensure_center_schema()
+    with connect_database() as conn:
+        allowed_center_ids = sorted(managed_center_ids(conn, current_user))
+        if current_user.get("role") == "CONTROLLER":
+            rows = conn.execute(
+                """SELECT u.id, u.username, u.role, u.center_id, ec.name, ec.code,
+                          u.is_active, (u.face_embedding IS NOT NULL) AS face_enrolled
+                   FROM users u
+                   LEFT JOIN exam_centers ec ON ec.id = u.center_id
+                   ORDER BY u.role, u.username"""
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """SELECT u.id, u.username, u.role, u.center_id, ec.name, ec.code,
+                          u.is_active, (u.face_embedding IS NOT NULL) AS face_enrolled
+                   FROM users u
+                   LEFT JOIN exam_centers ec ON ec.id = u.center_id
+                   WHERE u.center_id = ANY(%s)
+                   ORDER BY u.role, u.username""",
+                (allowed_center_ids,),
+            ).fetchall()
+    return {
+        "users": [
+            {
+                "id": r[0],
+                "username": r[1],
+                "role": r[2],
+                "center_id": r[3],
+                "center_name": r[4],
+                "center_code": r[5],
+                "is_active": bool(r[6]),
+                "face_enrolled": bool(r[7]),
+            }
+            for r in rows
+        ]
+    }
+
+
+@app.patch("/api/controller/users/{user_id}/status")
+def update_user_status(
+    user_id: int,
+    payload: UserStatusUpdateRequest,
+    current_user=Depends(require_master_admin),
+):
+    """Enable or disable a user account inside the caller's authorized center tree."""
+    if str(current_user.get("sub")) == str(user_id) and not payload.is_active:
+        raise HTTPException(status_code=400, detail="You cannot deactivate your own active account.")
+    ensure_center_schema()
+    with connect_database() as conn:
+        target = conn.execute(
+            "SELECT id, username, role, center_id FROM users WHERE id = %s", (user_id,)
+        ).fetchone()
+        if not target:
+            raise HTTPException(status_code=404, detail="User not found.")
+        if current_user.get("role") != "CONTROLLER":
+            allowed_center_ids = managed_center_ids(conn, current_user)
+            if target[3] not in allowed_center_ids or target[2] == "CONTROLLER":
+                raise HTTPException(status_code=403, detail="You cannot modify accounts outside your center tree.")
+        conn.execute("UPDATE users SET is_active = %s WHERE id = %s", (bool(payload.is_active), user_id))
+        conn.commit()
+    audit.record_local({
+        "event": "USER_STATUS_UPDATED",
+        "actor": current_user.get("username"),
+        "target_user_id": user_id,
+        "target_username": target[1],
+        "center_id": target[3],
+        "is_active": bool(payload.is_active),
+    })
+    return {"id": user_id, "username": target[1], "is_active": bool(payload.is_active)}
 
 
 @app.get("/api/controller/secure-papers")
@@ -2549,6 +2869,34 @@ async def enroll_face(
         "username": result[0],
         "role": current_user.get("role"),
     }
+@app.post("/api/face/detect")
+async def detect_face_probe(
+    request: Request,
+    file: UploadFile = File(...),
+    current_user=Depends(get_face_auth_context),
+):
+    """Lightweight live positioning probe. Never stores frames or approves login."""
+    if current_user.get("role") not in {"CONTROLLER", "MASTER_CENTER", "CENTER_OFFICER"}:
+        raise HTTPException(status_code=403, detail="Face detection is not allowed for this role.")
+    if current_user.get("token_use") == "preauth" and not pending_face_session(current_user):
+        raise HTTPException(status_code=401, detail="Authentication session expired. Please sign in again.")
+    try:
+        image_bytes = await file.read()
+        if not image_bytes:
+            raise ValueError("Empty camera frame received")
+        if len(image_bytes) > 5 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="Camera frame exceeds the allowed size.")
+        return await run_in_threadpool(detect_faces_with_meta, image_bytes)
+    except HTTPException:
+        raise
+    except ImportError:
+        raise HTTPException(status_code=503, detail="Face detection model is unavailable on the server.")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception:
+        raise HTTPException(status_code=503, detail="Face detection service encountered an error.")
+
+
 @app.post("/api/face/liveness")
 async def verify_liveness(
     request: Request,
@@ -2609,9 +2957,18 @@ async def verify_liveness(
         raise HTTPException(status_code=400, detail="Liveness verification could not be completed.")
 
     if not result["live"]:
+        session_expired = False
         if current_user.get("token_use") == "preauth":
             record_preauth_failure(current_user, request, "LIVENESS_REJECTED")
-            pending_face_sessions.pop(current_user.get("jti"), None)
+            session = pending_face_session(current_user)
+            if session:
+                retries = int(session.get("liveness_attempts", 0)) + 1
+                session["liveness_attempts"] = retries
+                if retries >= 3:
+                    pending_face_sessions.pop(current_user.get("jti"), None)
+                    session_expired = True
+            else:
+                session_expired = True
         record_local_security_event(
             {
                 "event": "LIVENESS_CHECK_FAILED",
@@ -2626,6 +2983,7 @@ async def verify_liveness(
                 "message": "Liveness verification failed",
                 "reason": result["reason"],
                 "movement_score": result.get("movement_score"),
+                "session_expired": session_expired,
             },
         )
 

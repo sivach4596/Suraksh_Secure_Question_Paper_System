@@ -19,6 +19,7 @@ import json
 import os
 import stat
 import tempfile
+import threading
 from pathlib import Path
 
 from cryptography.hazmat.primitives import hashes, serialization
@@ -312,6 +313,8 @@ class DevelopmentKeyProvider:
         self.manifest_path = self.key_dir / "keyring.json"
         self._active_rsa_version = 1
         self._rsa_versions = {1: (self.rsa_private_path, self.rsa_public_path)}
+        self._key_cache_lock = threading.Lock()
+        self._key_cache = {}
 
     @property
     def active_wrapping_key_version(self):
@@ -459,8 +462,25 @@ class DevelopmentKeyProvider:
             return self.rsa_private_path, self.rsa_public_path
         return self.key_dir / f"rsa_private_v{version}.enc", self.key_dir / f"rsa_public_v{version}.pem"
 
+    def _cached_key(self, path, loader):
+        info = path.stat()
+        fingerprint = (str(path), info.st_mtime_ns, info.st_size)
+        with self._key_cache_lock:
+            cached = self._key_cache.get(str(path))
+            if cached and cached[0] == fingerprint:
+                return cached[1]
+        key_obj = loader()
+        with self._key_cache_lock:
+            self._key_cache[str(path)] = (fingerprint, key_obj)
+        return key_obj
+
     def _load_private(self, path, legacy, purpose):
-        return serialization.load_pem_private_key(self._read_private(path, legacy, purpose), password=None)
+        return self._cached_key(
+            path,
+            lambda: serialization.load_pem_private_key(
+                self._read_private(path, legacy, purpose), password=None
+            ),
+        )
 
     def load_ecdsa_private(self): return self._load_private(self.ecdsa_private_path, "ecdsa_private.pem", b"ecdsa")
     def load_rsa_private(self, key_version=None):
@@ -471,15 +491,25 @@ class DevelopmentKeyProvider:
         purpose = b"rsa" if version == 1 else f"rsa:{version}".encode()
         return self._load_private(path, "rsa_private.pem", purpose)
     def load_ecdsa_public(self):
-        self._validate_owner_and_permissions(self.ecdsa_public_path, repair_permissions=True)
-        return serialization.load_pem_public_key(self.ecdsa_public_path.read_bytes())
+        return self._cached_key(
+            self.ecdsa_public_path,
+            lambda: (
+                self._validate_owner_and_permissions(self.ecdsa_public_path, repair_permissions=True),
+                serialization.load_pem_public_key(self.ecdsa_public_path.read_bytes()),
+            )[1],
+        )
     def load_rsa_public(self, key_version=None):
         version = self._active_rsa_version if key_version is None else int(key_version)
         _, path = self._rsa_versions.get(version, (None, None))
         if path is None:
             raise RuntimeError("Requested wrapping-key version is unavailable.")
-        self._validate_owner_and_permissions(path, repair_permissions=True)
-        return serialization.load_pem_public_key(path.read_bytes())
+        return self._cached_key(
+            path,
+            lambda: (
+                self._validate_owner_and_permissions(path, repair_permissions=True),
+                serialization.load_pem_public_key(path.read_bytes()),
+            )[1],
+        )
     def sign_digest(self, digest): return self.load_ecdsa_private().sign(digest, ec.ECDSA(hashes.SHA256()))
     def verify_digest(self, signature, digest): return self.load_ecdsa_public().verify(signature, digest, ec.ECDSA(hashes.SHA256()))
     def wrap_data_key(self, key, key_version=None): return self.load_rsa_public(key_version).encrypt(key, padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None))
