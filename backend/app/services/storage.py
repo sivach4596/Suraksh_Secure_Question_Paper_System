@@ -12,7 +12,7 @@ class SecureObjectStorage:
 
     def __init__(self):
         self.bucket = settings.supabase_bucket
-        self.local_mode = settings.app_env == "development"
+        self.local_mode = settings.app_env == "development" and not settings.use_supabase_storage
         self.local_root = (
             Path(settings.storage_dir) / "local_objects" / self.bucket
         ).resolve()
@@ -25,7 +25,7 @@ class SecureObjectStorage:
         self.headers = {}
         if not self.local_mode:
             if not settings.supabase_url or not settings.supabase_key:
-                raise RuntimeError("Supabase Storage is not configured for production.")
+                raise RuntimeError("Supabase Storage is not configured (set SUPABASE_URL and SUPABASE_KEY).")
             self.headers = {
                 "Authorization": f"Bearer {settings.supabase_key}",
                 "apikey": settings.supabase_key,

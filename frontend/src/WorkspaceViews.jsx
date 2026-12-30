@@ -70,6 +70,20 @@ function formatRole(role) {
   return role || "User";
 }
 
+function formatApiError(err, fallback) {
+  const detail = err?.response?.data?.detail;
+  if (typeof detail === "string" && detail.trim()) return detail;
+  if (Array.isArray(detail) && detail.length > 0) {
+    return detail.map((d) => (typeof d === "string" ? d : d?.msg || JSON.stringify(d))).join("; ");
+  }
+  if (detail && typeof detail === "object") {
+    return detail.message || JSON.stringify(detail);
+  }
+  if (typeof err?.response?.data?.error === "string") return err.response.data.error;
+  if (typeof err?.message === "string" && !err?.response) return err.message;
+  return fallback;
+}
+
 /* ============================================================================
    DASHBOARD VIEW
    ============================================================================ */
@@ -95,8 +109,10 @@ export function DashboardView({ api, user, initialSummary = null, onSummaryLoade
     } catch (err) {
       const status = err?.response?.status;
       setError(
-        err?.response?.data?.detail ||
+        formatApiError(
+          err,
           `Could not load dashboard metrics${status ? ` (HTTP ${status})` : ""}.`
+        )
       );
     } finally {
       setLoading(false);
@@ -490,7 +506,7 @@ export function UploadDocumentsView({ api, onUploaded, onOpenBank, onCreatePaper
       const count = res.data.report?.accepted_questions ?? res.data.questions?.length ?? 0;
       setMessage(`Preview ready: ${count} question${count === 1 ? "" : "s"} detected.`);
     } catch (err) {
-      setError(err.response?.data?.detail || "Could not preview this file.");
+      setError(formatApiError(err, "Could not preview this file."));
     } finally {
       setBusy(false);
       setPhase("");
@@ -529,9 +545,9 @@ export function UploadDocumentsView({ api, onUploaded, onOpenBank, onCreatePaper
       setUploadProgress(0);
       if (err.response?.status === 409 && err.response?.data?.code === "SAME_CENTER_DUPLICATE") {
         setDuplicateBank(err.response.data.existing_bank);
-        setError(err.response.data.detail);
+        setError(formatApiError(err, "This document has already been uploaded."));
       } else {
-        const msg = err.response?.data?.detail || "Upload failed. Verify the file type, integrity, and size.";
+        const msg = formatApiError(err, "Upload failed. Verify the file type, integrity, and size.");
         setError(msg);
         onNotify?.(msg, "error");
       }

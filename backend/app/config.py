@@ -60,14 +60,22 @@ class Settings(BaseSettings):
     supabase_url: str | None = None
     supabase_key: str | None = None
     supabase_bucket: str = "encrypted-papers"
+    use_supabase_storage: bool = False
 
     # POSTGRES_DSN remains the production setting. Development uses only
     # DATABASE_URL from the separate .env.development file.
     postgres_dsn: str | None = None
     database_url: str | None = None
     fabric_audit_url: str = ""
+    fabric_enabled: bool = False
+    fabric_gateway_url: str = "http://127.0.0.1:4000"
+    fabric_internal_api_key: str = ""
+    fabric_channel_name: str = "suraksh-channel"
+    fabric_chaincode_name: str = "suraksh-audit"
+    fabric_timeout_seconds: float = 15.0
     trusted_proxy_cidrs: str = ""
     # Needed to decrypt local development key files used by envelope encryption.
+    security_key_provider: Literal["development", "kms"] | None = None
     development_key_secret: str | None = None
 
     jwt_secret: str

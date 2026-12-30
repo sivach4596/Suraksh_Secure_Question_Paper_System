@@ -1406,6 +1406,194 @@ function MasterCenterPanel({ user, paperRefreshKey, mode = "centers", onNotify }
     }
   }
 
+function BlockchainAuditPanel({ papers, formatDate }) {
+  const [statusData, setStatusData] = useState(null);
+  const [selectedPaperId, setSelectedPaperId] = useState("");
+  const [historyEvents, setHistoryEvents] = useState([]);
+  const [latestRecord, setLatestRecord] = useState(null);
+  const [txHistory, setTxHistory] = useState([]);
+  const [verifyResult, setVerifyResult] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+
+  async function loadBlockchainStatus() {
+    try {
+      const res = await axios.get(`${API}/blockchain/status`, {
+        headers: { "Cache-Control": "no-store" },
+      });
+      setStatusData(res.data);
+    } catch (err) {
+      setError(err.response?.data?.detail || "Could not load Hyperledger Fabric status.");
+    }
+  }
+
+  async function loadPaperBlockchain(paperId) {
+    if (!paperId) return;
+    setLoading(true);
+    setError("");
+    setVerifyResult(null);
+    try {
+      const [histRes, latestRes, txRes] = await Promise.allSettled([
+        axios.get(`${API}/blockchain/papers/${paperId}/history`),
+        axios.get(`${API}/blockchain/papers/${paperId}/latest`),
+        axios.get(`${API}/blockchain/papers/${paperId}/transactions`),
+      ]);
+      setHistoryEvents(histRes.status === "fulfilled" ? (histRes.value.data.events || []) : []);
+      setLatestRecord(latestRes.status === "fulfilled" ? (latestRes.value.data.record || null) : null);
+      setTxHistory(txRes.status === "fulfilled" ? (txRes.value.data.ledgerTransactions || []) : []);
+    } catch (err) {
+      setError(err.response?.data?.detail || "Could not load blockchain records for this paper.");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function verifyPaperIntegrity() {
+    if (!selectedPaperId) return;
+    setLoading(true);
+    setError("");
+    try {
+      const res = await axios.post(`${API}/blockchain/papers/${selectedPaperId}/verify`, {});
+      setVerifyResult(res.data);
+      await loadPaperBlockchain(selectedPaperId);
+    } catch (err) {
+      setError(err.response?.data?.detail || "Blockchain integrity verification failed.");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    loadBlockchainStatus();
+  }, []);
+
+  useEffect(() => {
+    if (selectedPaperId) {
+      loadPaperBlockchain(selectedPaperId);
+    }
+  }, [selectedPaperId]);
+
+  const fabricInfo = statusData?.health?.fabric || {};
+  const connected = Boolean(fabricInfo.connected);
+
+  return (
+    <Card className="sx-animate-in">
+      <CardHeader
+        title="Blockchain Audit & Verification"
+        subtitle="Hyperledger Fabric permissioned audit trail, SHA-256 hash verification, and transaction inspection."
+        actions={
+          <Button variant="secondary" icon={<IconRefresh size={15} />} loading={loading} onClick={loadBlockchainStatus}>
+            Refresh Fabric
+          </Button>
+        }
+      />
+      {error && <AlertBanner variant="error">{error}</AlertBanner>}
+
+      <div className="sx-hash-grid" style={{ marginBottom: 16 }}>
+        <div>
+          <span>Fabric Status</span>
+          <Badge variant={connected ? "success" : "danger"} dot>
+            {connected ? "Connected" : (statusData?.enabled ? "Disconnected" : "Disabled")}
+          </Badge>
+        </div>
+        <div><span>Channel</span><code>{fabricInfo.channel || statusData?.channel || "suraksh-channel"}</code></div>
+        <div><span>Chaincode</span><code>{fabricInfo.chaincode || statusData?.chaincode || "suraksh-audit"}</code></div>
+        <div><span>Organization</span><code>{fabricInfo.mspId || "AuditorMSP"}</code></div>
+        <div><span>Latest Tx ID</span><code>{statusData?.latest_transaction?.fabric_tx_id || "—"}</code></div>
+      </div>
+
+      <div className="sx-row" style={{ gap: 12, marginBottom: 16, flexWrap: "wrap", alignItems: "flex-end" }}>
+        <Field label="Inspect Paper Lifecycle" style={{ flex: 1, minWidth: 260 }}>
+          <Select value={selectedPaperId} onChange={(e) => setSelectedPaperId(e.target.value)}>
+            <option value="">Choose a secure paper</option>
+            {papers.map((p) => (
+              <option key={p.paper_id} value={p.paper_id}>
+                {p.exam_name} · {p.paper_id}
+              </option>
+            ))}
+          </Select>
+        </Field>
+        <Button variant="primary" icon={<IconShield size={15} />} disabled={!selectedPaperId || loading} loading={loading} onClick={verifyPaperIntegrity}>
+          Verify Against Fabric
+        </Button>
+      </div>
+
+      {verifyResult && (
+        <div style={{ marginBottom: 16 }}>
+          <AlertBanner
+            variant={verifyResult.verification_status === "PASS" ? "success" : "error"}
+            title={`Integrity Verification: ${verifyResult.verification_status || (verifyResult.verified ? "PASS" : "FAIL")}`}
+          >
+            <div><b>Expected Blockchain Hash:</b> <code className="sx-mono">{verifyResult.expected_hash || "—"}</code></div>
+            <div><b>Actual Package Hash:</b> <code className="sx-mono">{verifyResult.actual_hash || "—"}</code></div>
+            <div><b>Timestamp:</b> {formatDate(verifyResult.timestamp)}</div>
+            {verifyResult.tx_id && <div><b>Fabric Tx ID:</b> <code className="sx-mono">{verifyResult.tx_id}</code></div>}
+            {verifyResult.error && <div>{verifyResult.error}</div>}
+          </AlertBanner>
+        </div>
+      )}
+
+      {latestRecord && (
+        <div className="sx-hash-grid" style={{ marginBottom: 16 }}>
+          <div><span>Lifecycle State</span><Badge variant="info">{latestRecord.lifecycleState}</Badge></div>
+          <div><span>Generated Hash</span><code>{latestRecord.generatedDocumentHash || "—"}</code></div>
+          <div><span>Encrypted Package Hash</span><code>{latestRecord.encryptedPackageHash || "—"}</code></div>
+          <div><span>Release Status</span><code>{latestRecord.releaseStatus || "—"}</code></div>
+          <div><span>Latest Tx</span><code>{latestRecord.latestTxId || "—"}</code></div>
+        </div>
+      )}
+
+      {historyEvents.length > 0 && (
+        <div className="sx-table-wrap" style={{ marginBottom: 16 }}>
+          <table className="sx-table">
+            <thead>
+              <tr><th>Time</th><th>Event Type</th><th>Organization</th><th>Transaction ID</th><th>Hash / Result</th></tr>
+            </thead>
+            <tbody>
+              {historyEvents.map((ev) => (
+                <tr key={ev.eventId}>
+                  <td className="sx-muted" style={{ whiteSpace: "nowrap" }}>{formatDate(ev.txTimestamp || ev.clientTimestamp)}</td>
+                  <td><strong>{ev.eventType}</strong></td>
+                  <td>{ev.mspId}</td>
+                  <td className="sx-mono">{ev.txId}</td>
+                  <td>
+                    <code className="sx-mono">{ev.encryptedPackageHash || ev.documentHash || ev.actualHash || "—"}</code>
+                    {ev.verificationStatus && (
+                      <div style={{ marginTop: 4 }}>
+                        <Badge variant={ev.verificationStatus === "PASS" ? "success" : "danger"}>{ev.verificationStatus}</Badge>
+                      </div>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {txHistory.length > 0 && (
+        <div className="sx-table-wrap">
+          <table className="sx-table">
+            <thead>
+              <tr><th>Ledger Tx ID</th><th>Commit Timestamp</th><th>Lifecycle State</th><th>Events Committed</th></tr>
+            </thead>
+            <tbody>
+              {txHistory.map((tx, idx) => (
+                <tr key={`${tx.txId}-${idx}`}>
+                  <td className="sx-mono">{tx.txId}</td>
+                  <td className="sx-muted">{formatDate(tx.timestamp)}</td>
+                  <td>{tx.state?.lifecycleState || "—"}</td>
+                  <td>{tx.state?.eventCount ?? "—"}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </Card>
+  );
+}
+
   if (mode === "audit") {
     return (
       <div className="sx-view">
@@ -1420,6 +1608,7 @@ function MasterCenterPanel({ user, paperRefreshKey, mode = "centers", onNotify }
           }
         />
         {error && <AlertBanner variant="error">{error}</AlertBanner>}
+        <BlockchainAuditPanel papers={papers} formatDate={formatDate} />
         <Card className="sx-animate-in">
           <CardHeader
             title="Audit Events"
@@ -1640,6 +1829,30 @@ function App() {
     setMobileNavOpen(false);
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
+
+  useEffect(() => {
+    const interceptorId = axios.interceptors.response.use(
+      (res) => res,
+      (err) => {
+        const status = err?.response?.status;
+        const url = String(err?.config?.url || "");
+        if (
+          status === 401 &&
+          user &&
+          !url.includes("/auth/login") &&
+          !url.includes("/face/")
+        ) {
+          localStorage.removeItem("suraksh_token");
+          localStorage.removeItem("suraksh_user");
+          delete axios.defaults.headers.common.Authorization;
+          setUser(null);
+          notify("Your session expired. Please sign in again.", "error");
+        }
+        return Promise.reject(err);
+      }
+    );
+    return () => axios.interceptors.response.eject(interceptorId);
+  }, [Boolean(user)]);
 
   useEffect(() => {
     if (!toast?.message) return undefined;
@@ -2565,8 +2778,38 @@ function App() {
   );
 }
 
+class AppErrorBoundary extends React.Component {
+  constructor(props) {
+    super(props);
+    this.state = { hasError: false, message: "" };
+  }
+  static getDerivedStateFromError(error) {
+    return { hasError: true, message: error?.message || "Unexpected rendering error." };
+  }
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div style={{ padding: 32, maxWidth: 560, margin: "48px auto", fontFamily: "system-ui, sans-serif" }}>
+          <h2 style={{ marginBottom: 8 }}>Something went wrong</h2>
+          <p style={{ color: "#475467", marginBottom: 16 }}>{this.state.message}</p>
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            style={{ padding: "10px 16px", borderRadius: 8, border: "1px solid #d0d5dd", cursor: "pointer" }}
+          >
+            Reload Page
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 createRoot(document.getElementById("root")).render(
-  sharedPaperId && sharedToken
-    ? <PaperReleasePage paperId={sharedPaperId} shareToken={sharedToken} />
-    : <App />
+  <AppErrorBoundary>
+    {sharedPaperId && sharedToken
+      ? <PaperReleasePage paperId={sharedPaperId} shareToken={sharedToken} />
+      : <App />}
+  </AppErrorBoundary>
 );

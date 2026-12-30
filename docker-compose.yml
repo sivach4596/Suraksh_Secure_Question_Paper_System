@@ -1,15 +1,36 @@
 services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: suraksh-postgres-dev
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-suraksh_dev}
+      POSTGRES_USER: ${POSTGRES_USER:-suraksh_dev}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in backend/.env.development}
+    ports:
+      - "127.0.0.1:55432:5432"
+    volumes:
+      - suraksh-dev-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
   backend:
     build:
       context: .
       dockerfile: Dockerfile
     container_name: suraksh-backend
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     env_file:
       - ./backend/.env.development
     environment:
       APP_ENV: development
+      STORAGE_DIR: /app/backend/storage_dev
+      LOCAL_DB_PROXY_TARGET: postgres:5432
+      LOCAL_DB_PROXY_PORT: ${POSTGRES_PORT:-54329}
+      FABRIC_GATEWAY_URL: http://host.docker.internal:4000
       BLOOM_MODEL_ID: Jrine/blooms
       BLOOM_MODEL_DIR: /models/jrine-blooms
       BLOOM_MODEL_PRELOAD: "true"
@@ -24,6 +45,9 @@ services:
       - suraksh_storage:/app/backend/storage_dev
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    depends_on:
+      postgres:
+        condition: service_healthy
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/api/model/ready"]
@@ -33,6 +57,7 @@ services:
       retries: 3
 
 volumes:
+  suraksh-dev-postgres:
   bloom_models:
     name: suraksh_bloom_models
   suraksh_storage:

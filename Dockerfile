@@ -11,14 +11,18 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Minimal system libraries for Pillow/PyMuPDF/psycopg/build tooling
+# Minimal system libraries for Pillow/PyMuPDF/psycopg/dlib/socat/build tooling
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     cmake \
+    pkg-config \
     libopenblas-dev \
     liblapack-dev \
+    libx11-dev \
+    libgtk-3-dev \
     libgl1 \
     libglib2.0-0 \
+    socat \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
@@ -31,18 +35,22 @@ RUN pip install --upgrade pip && \
 # Install core backend dependencies
 COPY backend/requirements.txt /tmp/requirements.txt
 RUN grep -viE "^(torch|transformers|safetensors|huggingface-hub)" /tmp/requirements.txt > /tmp/requirements-core.txt && \
-    pip install -r /tmp/requirements-core.txt
+    pip install -r /tmp/requirements-core.txt && \
+    python -c "import face_recognition, dlib, fastapi, uvicorn, psycopg; print('Backend dependencies verified')"
 
 # Copy backend source & download script (model weights live in persistent volume /models)
 COPY backend /app/backend
+COPY backend/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
-RUN mkdir -p /models/jrine-blooms /app/backend/storage && \
-    chmod +x /app/backend/scripts/download_bloom_model.py
+RUN mkdir -p /models/jrine-blooms /app/backend/storage /app/backend/storage_dev && \
+    sed -i 's/\r$//' /usr/local/bin/docker-entrypoint.sh && \
+    chmod +x /app/backend/scripts/download_bloom_model.py /usr/local/bin/docker-entrypoint.sh
 
 EXPOSE 8000
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
     CMD curl -fsS http://127.0.0.1:8000/api/model/health || exit 1
 
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 # Download model only if missing in persistent volume, then start FastAPI
 CMD ["sh", "-c", "python /app/backend/scripts/download_bloom_model.py && uvicorn app.main:app --app-dir /app/backend --host 0.0.0.0 --port 8000"]

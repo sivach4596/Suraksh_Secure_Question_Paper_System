@@ -15,6 +15,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, model_validator
 import psycopg
 from .services.face_service import (
+    FaceServiceUnavailableError,
     check_liveness,
     compare_faces,
     detect_faces_with_meta,
@@ -30,7 +31,7 @@ from .services.auth import (
     decode_access_token,
     hash_password,
 )
-from fastapi.responses import RedirectResponse, Response
+from fastapi.responses import JSONResponse, RedirectResponse, Response
 from starlette.concurrency import run_in_threadpool
 from .config import settings
 from .services.audit import AuditService
@@ -50,6 +51,7 @@ from .services.paper_store import GeneratedPaperStore
 from .services.risk import assess_login_risk, required_face_matches
 from .services.monitoring import PersistentPaperMonitoringSessions
 from .services.database import connect_database
+from .services.blockchain_service import BlockchainService, BlockchainVerificationError
 from .services.rate_limit import SlidingWindowRateLimiter, DatabaseSlidingWindowRateLimiter
 from .services.request_metadata import TrustedRequestMetadataMiddleware
 
@@ -64,6 +66,11 @@ app = FastAPI(
     title="Suraksh Secure Question Paper System",
     version="4.0.0"
 )
+
+
+@app.exception_handler(FaceServiceUnavailableError)
+async def handle_face_service_unavailable(_request: Request, exc: FaceServiceUnavailableError):
+    return JSONResponse(status_code=503, content={"detail": str(exc)})
 app.add_middleware(
     TrustedRequestMetadataMiddleware,
     trusted_proxy_cidrs=settings.trusted_proxy_cidrs,
@@ -346,6 +353,7 @@ security = SecurityManager(str(ROOT / "keys"), key_provider)
 object_storage = SecureObjectStorage()
 metadata_store = MetadataStore()
 audit = AuditService()
+blockchain_service = BlockchainService()
 question_bank_store = QuestionBankStore(content_crypto=security)
 paper_store = GeneratedPaperStore(content_crypto=security)
 
@@ -451,7 +459,7 @@ def health():
         "metadata": metadata_store.mode,
         "audit": (
             "hyperledger-fabric"
-            if settings.fabric_audit_url
+            if (blockchain_service.enabled or settings.fabric_audit_url)
             else "local-audit-fallback"
         ),
         "max_upload_size_bytes": settings.max_upload_size_bytes,
@@ -1597,6 +1605,30 @@ def generate_question_paper(
     else:
         result["questions"] = []
 
+    paper_doc_hash = hashlib.sha256(
+        json.dumps(
+            {
+                "paper_id": paper_id,
+                "exam_name": request.exam_name,
+                "bank_id": paper_bank_id,
+                "question_ids": selected_question_ids,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+    blockchain_gen = blockchain_service.record_paper_generated(
+        paper_id=paper_id,
+        document_hash=paper_doc_hash,
+        generator_id=current_user.get("username") or str(current_user.get("sub")),
+        metadata={
+            "exam_name": request.exam_name,
+            "question_count": len(selected_question_ids),
+            "center_id": current_user.get("center_id"),
+        },
+    )
+    result["blockchain"] = blockchain_gen
+
     audit.record({
         "event": "PAPER_GENERATED",
         "actor": current_user.get("username"),
@@ -1608,6 +1640,8 @@ def generate_question_paper(
         "question_count": len(selected_question_ids),
         "exam_name": request.exam_name,
         "blueprint": blueprint,
+        "document_hash": paper_doc_hash,
+        "fabric_tx_id": blockchain_gen.get("tx_id"),
     })
     return result
 
@@ -1769,7 +1803,7 @@ def secure_question_paper(
             ).hexdigest()
 
         object_name = (
-            f"{paper_id}/encrypted_question_paper.bin"
+            f"question-papers/{paper_id}/encrypted_question_paper.bin"
         )
 
         storage_ref = object_storage.put(
@@ -1793,6 +1827,17 @@ def secure_question_paper(
         )
         paper_store.update_security(paper_id, "SECURED", secure_metadata)
 
+        blockchain_enc = blockchain_service.record_paper_encrypted(
+            paper_id=paper_id,
+            encrypted_package_hash=secure_metadata["sha256_hash"],
+            encryption_algorithm=secure_metadata["encryption_algorithm"],
+            metadata={
+                "storage_reference": storage_ref,
+                "pdf_sha256_hash": secure_metadata["pdf_sha256_hash"],
+                "actor": current_user.get("username"),
+            },
+        )
+
         audit_result = audit.record(
             {
                 "event": "PAPER_SECURED",
@@ -1801,6 +1846,7 @@ def secure_question_paper(
                 "sha256_hash": secure_metadata["sha256_hash"],
                 "storage_reference": storage_ref,
                 "release_at": secure_metadata["release_at"],
+                "fabric_tx_id": blockchain_enc.get("tx_id"),
             }
         )
 
@@ -1823,6 +1869,7 @@ def secure_question_paper(
             "release_at": secure_metadata["release_at"],
             "share_token": share_token,
             "audit": audit_result,
+            "blockchain": blockchain_enc,
         }
 
     except Exception as exc:
@@ -1909,7 +1956,20 @@ def shared_paper_download(
 
     try:
         encrypted_bytes = object_storage.get(record["storage_path"])
+        actual_hash = hashlib.sha256(encrypted_bytes).hexdigest()
+        blockchain_service.verify_paper_integrity(
+            paper_id,
+            actual_hash,
+            record["metadata"].get("sha256_hash"),
+            role="CENTER_OFFICER",
+        )
         pdf_bytes = security.decrypt_pdf(encrypted_bytes, record["metadata"])
+        blockchain_service.record_paper_downloaded(
+            paper_id,
+            "shared-link",
+            actual_hash,
+            {"release_at": release_at.isoformat() if release_at else None},
+        )
         audit.record(
             {
                 "event": "SHARED_PAPER_RELEASED",
@@ -1925,6 +1985,8 @@ def shared_paper_download(
                 "Cache-Control": "no-store",
             },
         )
+    except BlockchainVerificationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except HTTPException:
         raise
     except Exception as exc:
@@ -2025,6 +2087,16 @@ def assign_paper_to_center(
             }
         )
 
+    blockchain_release = blockchain_service.record_paper_released(
+        paper_id=data.paper_id,
+        scheduled_release_time=data.release_at.isoformat(),
+        actual_release_time=datetime.now(timezone.utc).isoformat(),
+        metadata={
+            "center_ids": requested_center_ids,
+            "assigned_by": current_user.get("username"),
+        },
+    )
+
     assignment_items = [
         {
             "assignment_id": row[0],
@@ -2045,6 +2117,7 @@ def assign_paper_to_center(
         "assignment": assignment_items[0],
         "centers": center_items,
         "center": center_items[0],
+        "blockchain": blockchain_release,
     }
 
 
@@ -2370,11 +2443,32 @@ def verify_secure_paper(
         encrypted_bytes = object_storage.get(
             record["storage_path"]
         )
+        actual_hash = hashlib.sha256(encrypted_bytes).hexdigest()
 
         result = security.verify_package(
             encrypted_bytes,
             record["metadata"]
         )
+        if blockchain_service.enabled:
+            try:
+                bc_verify = blockchain_service.verify_paper_integrity(
+                    paper_id,
+                    actual_hash,
+                    record["metadata"].get("sha256_hash"),
+                    role="AUDITOR",
+                )
+                result["blockchain_verification"] = bc_verify
+            except BlockchainVerificationError as exc:
+                result["valid"] = False
+                result["reason"] = str(exc)
+                result["blockchain_verification"] = {
+                    "verified": False,
+                    "verification_status": "FAIL",
+                    "actual_hash": actual_hash,
+                    "expected_hash": record["metadata"].get("sha256_hash"),
+                    "error": str(exc),
+                }
+
         if result.get("valid"):
             security.decrypt_pdf(encrypted_bytes, record["metadata"])
             result["original_pdf_hashes_valid"] = bool(
@@ -2430,6 +2524,13 @@ def secure_download(
         encrypted_bytes = object_storage.get(
             record["storage_path"]
         )
+        actual_hash = hashlib.sha256(encrypted_bytes).hexdigest()
+        blockchain_service.verify_paper_integrity(
+            paper_id,
+            actual_hash,
+            record["metadata"].get("sha256_hash"),
+            role="AUDITOR",
+        )
 
         pdf_bytes = security.decrypt_pdf(
             encrypted_bytes,
@@ -2450,6 +2551,8 @@ def secure_download(
             "Pragma": "no-cache", "X-Content-Type-Options": "nosniff",
         })
 
+    except BlockchainVerificationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception:
         raise HTTPException(
             500,
@@ -2588,9 +2691,34 @@ def timed_release_download(
                       "center_id": current_user.get("center_id"), "paper_id": paper_id,
                       "reason": "INVALID_OR_EXPIRED_MONITORING_SESSION"})
         raise HTTPException(status_code=403, detail="Start and pass face monitoring before viewing this paper.")
+    actual_hash = hashlib.sha256(encrypted_bytes).hexdigest()
+    try:
+        blockchain_service.verify_paper_integrity(
+            paper_id,
+            actual_hash,
+            record["metadata"].get("sha256_hash"),
+            role="CENTER_OFFICER",
+        )
+    except BlockchainVerificationError as exc:
+        record_local_security_event({
+            "event": "PAPER_INTEGRITY_FAILED",
+            "actor": current_user.get("username"),
+            "center_id": center_id,
+            "paper_id": paper_id,
+            "actual_hash": actual_hash,
+            "reason": str(exc),
+        })
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     pdf_bytes = security.decrypt_pdf(
         encrypted_bytes,
         record["metadata"]
+    )
+    blockchain_service.record_paper_downloaded(
+        paper_id,
+        str(center_id),
+        actual_hash,
+        {"actor": current_user.get("username")},
     )
     record_local_security_event({
         "event": "PAPER_RELEASED",
@@ -3131,3 +3259,113 @@ async def verify_face(
             trusted_location_hash=location_hash or session.get("trusted_location_hash"),
         )
     return response
+
+
+# ============================================================
+# HYPERLEDGER FABRIC BLOCKCHAIN AUDIT & VERIFICATION APIs
+# ============================================================
+
+
+@app.get("/api/blockchain/status")
+def get_blockchain_status(current_user=Depends(require_master_admin)):
+    ensure_center_schema()
+    health = blockchain_service.get_gateway_health()
+    outbox = blockchain_service.list_outbox_events(limit=20)
+    latest_tx = next((item for item in outbox if item.get("status") == "COMMITTED" and item.get("fabric_tx_id")), None)
+    return {
+        "enabled": blockchain_service.enabled,
+        "health": health,
+        "channel": settings.fabric_channel_name,
+        "chaincode": settings.fabric_chaincode_name,
+        "latest_transaction": latest_tx,
+        "outbox_summary": {
+            "recent_count": len(outbox),
+            "pending_count": sum(1 for item in outbox if item.get("status") in ("PENDING", "SUBMITTED")),
+            "failed_count": sum(1 for item in outbox if item.get("status") == "FAILED"),
+        },
+    }
+
+
+@app.get("/api/blockchain/outbox")
+def get_blockchain_outbox(
+    paper_id: str | None = None,
+    limit: int = Query(default=100, ge=1, le=500),
+    current_user=Depends(require_master_admin),
+):
+    ensure_center_schema()
+    return {"events": blockchain_service.list_outbox_events(paper_id=paper_id, limit=limit)}
+
+
+@app.post("/api/blockchain/outbox/flush")
+def flush_blockchain_outbox(current_user=Depends(require_master_admin)):
+    ensure_center_schema()
+    return blockchain_service.flush_pending_outbox()
+
+
+@app.get("/api/blockchain/papers/{paper_id}/history")
+def get_blockchain_paper_history(paper_id: str, current_user=Depends(require_master_admin)):
+    ensure_center_schema()
+    record = metadata_store.get(paper_id)
+    if record:
+        ensure_master_resource_access(record, current_user)
+    try:
+        ledger = blockchain_service.get_paper_audit_history(paper_id)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Could not query Fabric paper history: {exc}") from exc
+    return {
+        "paper_id": paper_id,
+        "events": ledger.get("events", []),
+        "outbox": blockchain_service.list_outbox_events(paper_id=paper_id, limit=100),
+    }
+
+
+@app.get("/api/blockchain/papers/{paper_id}/latest")
+def get_blockchain_latest_paper_record(paper_id: str, current_user=Depends(require_master_admin)):
+    ensure_center_schema()
+    record = metadata_store.get(paper_id)
+    if record:
+        ensure_master_resource_access(record, current_user)
+    try:
+        return blockchain_service.get_latest_paper_record(paper_id)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Could not query latest Fabric paper record: {exc}") from exc
+
+
+@app.get("/api/blockchain/papers/{paper_id}/transactions")
+def get_blockchain_paper_transactions(paper_id: str, current_user=Depends(require_master_admin)):
+    ensure_center_schema()
+    record = metadata_store.get(paper_id)
+    if record:
+        ensure_master_resource_access(record, current_user)
+    try:
+        return blockchain_service.get_transaction_history(paper_id)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Could not query Fabric transaction history: {exc}") from exc
+
+
+@app.post("/api/blockchain/papers/{paper_id}/verify")
+def verify_paper_against_blockchain(paper_id: str, current_user=Depends(require_master_admin)):
+    ensure_center_schema()
+    record = metadata_store.get(paper_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="Secure paper metadata not found.")
+    ensure_master_resource_access(record, current_user)
+    encrypted_bytes = object_storage.get(record["storage_path"])
+    actual_hash = hashlib.sha256(encrypted_bytes).hexdigest()
+    expected_hash = (record.get("metadata") or {}).get("sha256_hash")
+    try:
+        result = blockchain_service.verify_paper_integrity(
+            paper_id,
+            actual_hash,
+            expected_hash,
+            role="AUDITOR",
+        )
+        return result
+    except BlockchainVerificationError as exc:
+        return {
+            "verified": False,
+            "verification_status": "FAIL",
+            "expected_hash": expected_hash,
+            "actual_hash": actual_hash,
+            "error": str(exc),
+        }

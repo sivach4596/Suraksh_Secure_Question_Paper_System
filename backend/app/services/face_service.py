@@ -4,13 +4,22 @@ import threading
 _face_lock = threading.Lock()
 
 
+class FaceServiceUnavailableError(RuntimeError):
+    """Raised when the optional face_recognition dependency is not installed."""
+
+
 def _face_recognition():
     """Load the optional camera/ML stack only when a face operation is used.
 
     This keeps API startup and deterministic tests that mock face operations
     independent of heavyweight model and numerical-library imports.
     """
-    import face_recognition
+    try:
+        import face_recognition
+    except ImportError as exc:
+        raise FaceServiceUnavailableError(
+            "Face recognition is unavailable on the server because the 'face_recognition' package is not installed."
+        ) from exc
 
     return face_recognition
 

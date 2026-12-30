@@ -12,6 +12,10 @@ bcrypt
 psycopg[binary]
 httpx
 PyJWT
+numpy
+Pillow
+setuptools<81
+face_recognition
 torch>=2.2,<3.0
 transformers>=4.45,<5.0
 safetensors>=0.4
