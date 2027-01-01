@@ -2270,12 +2270,26 @@ def get_secure_papers_for_assignment(
     }
 
 
+def _sync_released_assignments(conn) -> None:
+    """Promote scheduled assignments to RELEASED once their release time arrives."""
+    conn.execute(
+        """
+        UPDATE paper_assignments
+        SET status = 'RELEASED'
+        WHERE status = 'SCHEDULED'
+          AND release_at <= NOW()
+        """
+    )
+
+
 @app.get("/api/controller/paper-assignments")
 def get_all_paper_assignments(
     current_user=Depends(require_master_admin),
 ):
     ensure_center_schema()
     with connect_database() as conn:
+        _sync_released_assignments(conn)
+        conn.commit()
         allowed_center_ids = managed_center_ids(conn, current_user)
         rows = conn.execute(
             """
@@ -2617,6 +2631,8 @@ def timed_release_download(
     center_id = current_user.get("center_id")
 
     with connect_database() as conn:
+        _sync_released_assignments(conn)
+        conn.commit()
         assignment = conn.execute(
             """
             SELECT release_at, status
@@ -2893,6 +2909,8 @@ def get_center_exam_papers(
         )
 
     with connect_database() as conn:
+        _sync_released_assignments(conn)
+        conn.commit()
         rows = conn.execute(
             """
             SELECT

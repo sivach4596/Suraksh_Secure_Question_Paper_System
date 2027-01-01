@@ -742,6 +742,7 @@ function CenterOfficerDashboard({ user, onLogout, paperId }) {
   const [papers, setPapers] = useState([]);
   const [loading, setLoading] = useState(true);
   const [openingPaperId, setOpeningPaperId] = useState("");
+  const [downloadingPaperId, setDownloadingPaperId] = useState("");
   const [error, setError] = useState("");
   const [currentTime, setCurrentTime] = useState(Date.now());
   const monitorStreamRef = useRef(null);
@@ -922,9 +923,78 @@ function CenterOfficerDashboard({ user, onLogout, paperId }) {
       stopPaperMonitoring(true);
       viewerWindow.close();
       const status = err.response?.status;
-      setError(status === 423 ? "Question paper is still time-locked." : status === 403 ? "Access denied for this paper." : status === 404 ? "Question paper not found." : "Unable to open the secure question paper.");
+      let detail = err.response?.data?.detail;
+      if (!detail && err.response?.data instanceof Blob) {
+        try {
+          const parsed = JSON.parse(await err.response.data.text());
+          detail = parsed?.detail;
+        } catch { /* ignore non-JSON blob */ }
+      }
+      setError(
+        detail ||
+          (status === 423
+            ? "Question paper is still time-locked."
+            : status === 403
+              ? "Access denied for this paper."
+              : status === 404
+                ? "Question paper not found."
+                : err.message || "Unable to open the secure question paper.")
+      );
     } finally {
       setOpeningPaperId("");
+    }
+  };
+
+  const downloadSecurePaper = async (paper) => {
+    stopPaperMonitoring(true);
+    let monitorSession = null;
+    try {
+      setDownloadingPaperId(paper.paper_id);
+      setError("");
+      monitorSession = await beginPaperMonitoring(paper);
+      const response = await axios.get(`${API}/exam/${paper.paper_id}/timed-release`, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          ...(monitorSession ? { "X-Face-Monitor-Session": monitorSession } : {}),
+        },
+        responseType: "blob",
+      });
+      const contentType = response.headers["content-type"] || "";
+      if (!contentType.includes("application/pdf")) {
+        setError("Paper is still encrypted and cannot be downloaded before release time.");
+        return;
+      }
+      const pdfBlob = new Blob([response.data], { type: "application/pdf" });
+      const url = window.URL.createObjectURL(pdfBlob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `${(paper.exam_name || "Suraksh_Question_Paper").replace(/[^a-z0-9._-]+/gi, "_")}.pdf`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => window.URL.revokeObjectURL(url), 10000);
+    } catch (err) {
+      const denied = ["NotAllowedError", "PermissionDeniedError", "SecurityError"].includes(err.name);
+      void reportMonitoringFailure(paper.paper_id, denied ? "camera_permission_denied" : "capture_failed", monitorSession);
+      const status = err.response?.status;
+      let detail = err.response?.data?.detail;
+      if (!detail && err.response?.data instanceof Blob) {
+        try {
+          const parsed = JSON.parse(await err.response.data.text());
+          detail = parsed?.detail;
+        } catch { /* ignore */ }
+      }
+      setError(
+        detail ||
+          (status === 423
+            ? "Question paper is still time-locked."
+            : status === 403
+              ? "Access denied for this paper."
+              : err.message || "Unable to download the secure question paper.")
+      );
+    } finally {
+      stopPaperMonitoring(false);
+      setDownloadingPaperId("");
     }
   };
 
@@ -1026,14 +1096,28 @@ function CenterOfficerDashboard({ user, onLogout, paperId }) {
                           <strong>{countdown}</strong>
                         </div>
                       )}
-                      <Button
-                        variant={released ? "primary" : "secondary"}
-                        icon={released ? <IconEye size={15} /> : <IconLock size={15} />}
-                        loading={openingPaperId === paper.paper_id}
-                        onClick={() => viewSecurePaper(paper)}
-                      >
-                        {released ? "View Question Paper" : "Inspect Encrypted Copy"}
-                      </Button>
+                      <div className="sx-row" style={{ gap: 8, flexWrap: "wrap" }}>
+                        <Button
+                          variant={released ? "primary" : "secondary"}
+                          icon={released ? <IconEye size={15} /> : <IconLock size={15} />}
+                          loading={openingPaperId === paper.paper_id}
+                          disabled={Boolean(downloadingPaperId)}
+                          onClick={() => viewSecurePaper(paper)}
+                        >
+                          {released ? "View Question Paper" : "Inspect Encrypted Copy"}
+                        </Button>
+                        {released && (
+                          <Button
+                            variant="secondary"
+                            icon={<IconDownload size={15} />}
+                            loading={downloadingPaperId === paper.paper_id}
+                            disabled={Boolean(openingPaperId)}
+                            onClick={() => downloadSecurePaper(paper)}
+                          >
+                            Download PDF
+                          </Button>
+                        )}
+                      </div>
                     </div>
                   );
                 })}
@@ -1761,7 +1845,7 @@ function BlockchainAuditPanel({ papers, formatDate }) {
                     </td>
                     <td>{a.center_name} ({a.center_code})</td>
                     <td className="sx-muted">{formatDate(a.release_at)}</td>
-                    <td><Badge variant="info" dot>{a.status}</Badge></td>
+                    <td><Badge variant={a.status === "RELEASED" ? "success" : "info"} dot>{a.status}</Badge></td>
                   </tr>
                 ))}
               </tbody>
